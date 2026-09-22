@@ -19,7 +19,7 @@ API_SECRET = os.getenv('ALPACA_SECRET_KEY')
 client = TradingClient(API_KEY, API_SECRET, paper=True)  # paper trading only
 forecast_url = "https://api.open-meteo.com/v1/forecast"
 
-STRATEGY_CONFIG = {'window': 15, 'threshold': 1.0, 'qty': 5}
+STRATEGY_CONFIG = {'window': 15, 'threshold': 1.0, 'qty': 5, 'allow_short': False}
 ASSET_MAP = {'US_AGRICULTURE': {'ticker': 'WEAT', 'lat': 41.8781, 'lon': -87.6298, 'name': 'Chicago (Wheat Belt)'}, 'US_ENERGY': {'ticker': 'UNG', 'lat': 29.7604, 'lon': -95.3698, 'name': 'Houston (Energy/Gas Hub)'}}
 
 def generate_signal(temp_series, window=STRATEGY_CONFIG['window'], threshold=STRATEGY_CONFIG['threshold']):
@@ -59,6 +59,17 @@ def fetch_latest_weather(lat, lon):
         print(f"Weather error: {e}")
     return None
 
+def submit_order_safely(ticker, side, reason):
+    # Never let one bad order kill the whole unattended run. A short you're
+    # not permitted to place (cash account, no margin), a rejected symbol, or
+    # a transient network error all land here and get logged instead of
+    # crashing the loop and leaving positions unflattened.
+    try:
+        client.submit_order(MarketOrderRequest(symbol=ticker, qty=STRATEGY_CONFIG['qty'], side=side, time_in_force=TimeInForce.DAY))
+        print(f"  [ORDER] {side.value} {ticker} ({reason})")
+    except Exception as e:
+        print(f"  [ORDER FAILED] {side.value} {ticker} ({reason}): {e}")
+
 def run_trading_window():
     print(f"Cloud trading window started at {datetime.now().strftime('%Y-%m-%d %H:%M:%S UTC')}")
     end_time = time.time() + (5.5 * 3600)
@@ -68,40 +79,47 @@ def run_trading_window():
     scan_interval = 3600
     last_signal_day = {}
 
-    while time.time() < end_time:
-        print(f"\n--- [Scan: {datetime.now().strftime('%H:%M:%S')}] ---")
+    try:
+        while time.time() < end_time:
+            print(f"\n--- [Scan: {datetime.now().strftime('%H:%M:%S')}] ---")
+            try:
+                positions = {p.symbol for p in client.get_all_positions()}
+            except Exception:
+                positions = set()
+
+            for sector, info in ASSET_MAP.items():
+                ticker = info['ticker']
+                temp_series = fetch_latest_weather(info['lat'], info['lon'])
+                if temp_series is None or temp_series.empty:
+                    continue
+                z_scores, signal = generate_signal(temp_series)
+                latest_day = temp_series.index[-1]
+                z, sig = z_scores.iloc[-1], signal.iloc[-1]
+                print(f"  [{info['name']}] Temp: {temp_series.iloc[-1]}C | Z-Score: {z:.2f}")
+
+                if ticker in positions or last_signal_day.get(ticker) == latest_day:
+                    continue
+
+                if sig == -1:
+                    if STRATEGY_CONFIG.get('allow_short', True):
+                        submit_order_safely(ticker, OrderSide.SELL, "heat stress")
+                    else:
+                        print(f"  - {ticker}: short signal, but allow_short=False (account can't short) -> holding")
+                    last_signal_day[ticker] = latest_day
+                elif sig == 1:
+                    submit_order_safely(ticker, OrderSide.BUY, "cold demand")
+                    last_signal_day[ticker] = latest_day
+
+            time.sleep(min(scan_interval, max(end_time - time.time(), 0)) or 1)
+    finally:
+        # Runs even if something above raised, so a crash mid-window can't
+        # leave an unflattened position sitting until the next run.
+        print("Window ending. Flattening portfolio...")
         try:
-            positions = {p.symbol for p in client.get_all_positions()}
-        except Exception:
-            positions = set()
-
-        for sector, info in ASSET_MAP.items():
-            ticker = info['ticker']
-            temp_series = fetch_latest_weather(info['lat'], info['lon'])
-            if temp_series is None or temp_series.empty:
-                continue
-            z_scores, signal = generate_signal(temp_series)
-            latest_day = temp_series.index[-1]
-            z, sig = z_scores.iloc[-1], signal.iloc[-1]
-            print(f"  [{info['name']}] Temp: {temp_series.iloc[-1]}C | Z-Score: {z:.2f}")
-
-            if ticker in positions or last_signal_day.get(ticker) == latest_day:
-                continue
-
-            if sig == -1:
-                client.submit_order(MarketOrderRequest(symbol=ticker, qty=STRATEGY_CONFIG['qty'], side=OrderSide.SELL, time_in_force=TimeInForce.DAY))
-                print(f"  [ORDER] Shorted {ticker} (heat stress)")
-                last_signal_day[ticker] = latest_day
-            elif sig == 1:
-                client.submit_order(MarketOrderRequest(symbol=ticker, qty=STRATEGY_CONFIG['qty'], side=OrderSide.BUY, time_in_force=TimeInForce.DAY))
-                print(f"  [ORDER] Bought {ticker} (cold demand)")
-                last_signal_day[ticker] = latest_day
-
-        time.sleep(min(scan_interval, max(end_time - time.time(), 0)) or 1)
-
-    print("Window ending. Flattening portfolio...")
-    client.close_all_positions(cancel_orders=True)
-    print("Portfolio flattened. Cloud worker shutting down cleanly.")
+            client.close_all_positions(cancel_orders=True)
+            print("Portfolio flattened. Cloud worker shutting down cleanly.")
+        except Exception as e:
+            print(f"  [FLATTEN FAILED] {e} -- check open positions manually in the Alpaca dashboard.")
 
 if __name__ == "__main__":
     run_trading_window()
