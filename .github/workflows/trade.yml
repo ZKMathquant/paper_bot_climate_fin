@@ -2,10 +2,17 @@ name: Cloud Climate Trading Bot (Multi-Asset)
 
 on:
   workflow_dispatch:
-  # Uncomment to also run automatically every night instead of triggering
-  # manually from this notebook:
+    inputs:
+      window_hours:
+        description: 'Hours to trade before flattening & stopping (decimal, e.g. 5.5). Leave default to reuse what was set at deploy time.'
+        required: false
+        default: '3.1667'
+  # US equities only trade 13:30-20:00 UTC (9:30-16:00 ET) while daylight time
+  # is in force (until 1 Nov 2026), 14:30-21:00 UTC after. The bot places NO
+  # orders while the market is closed, so trigger/schedule it inside that window,
+  # e.g. weekdays 13:35 UTC (a run then ends before the close if long enough):
   # schedule:
-  #   - cron: '0 2 * * *'
+  #   - cron: '35 13 * * 1-5'
 
 jobs:
   trade:
@@ -24,4 +31,13 @@ jobs:
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-        run: python cloud_bot.py
+          DISCORD_LOG_WEBHOOK_URL: ${{ secrets.DISCORD_LOG_WEBHOOK_URL }}
+          DISCORD_CONTROL_WEBHOOK_URL: ${{ secrets.DISCORD_CONTROL_WEBHOOK_URL }}
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          DISCORD_ALLOWED_USER_IDS: ${{ secrets.DISCORD_ALLOWED_USER_IDS }}
+          # Empty on a schedule-triggered run (no inputs exist then) -- the
+          # bot itself treats an empty/unset value as "use the baked-in
+          # default from deploy time", so scheduled runs still get a sane
+          # duration without this ever being blank on the Python side.
+          WINDOW_HOURS: ${{ github.event.inputs.window_hours }}
+        run: python -u cloud_bot.py
