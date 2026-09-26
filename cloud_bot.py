@@ -3,6 +3,14 @@
 # Everything below STRATEGY_CONFIG was copied verbatim from the backtested/
 # Granger-validated Colab session via inspect.getsource() — do not
 # hand-edit; change the notebook and redeploy instead.
+#
+# Runs in one of two modes, chosen entirely by env vars at process start
+# (same file, same code, either deployment target):
+#   RUN_MODE unset / "window"  -> GitHub Actions: trades for WINDOW_HOURS,
+#                                  flattens, exits (job would be killed at ~6h
+#                                  regardless, so this is designed around that)
+#   RUN_MODE="continuous"      -> GCP VM under systemd: runs until a graceful
+#                                  SIGTERM (systemctl stop), only flattening then
 # ============================================================================
 import os
 import re
@@ -37,7 +45,7 @@ client = TradingClient(API_KEY, API_SECRET, paper=True)  # paper trading only
 
 STRATEGY_CONFIG = {'window': 15, 'threshold': 1.0, 'qty': 5, 'allow_short': False}
 EXPANDED_UNIVERSE = {'WEAT': {'asset_class': 'agriculture', 'lat': 41.8781, 'lon': -87.6298, 'weather_hub': 'Chicago (Wheat Belt)', 'causal_story': 'Heat stress at flowering hurts wheat yield -> tighter supply -> price up on heat', 'hedge_role': None, 'options_eligible': False}, 'CORN': {'asset_class': 'agriculture', 'lat': 41.5868, 'lon': -93.625, 'weather_hub': 'Des Moines (Corn Belt)', 'causal_story': 'Heat/drought stress during pollination hurts corn yield -> tighter supply -> price up on heat', 'hedge_role': None, 'options_eligible': False}, 'SOYB': {'asset_class': 'agriculture', 'lat': 40.6331, 'lon': -89.3985, 'weather_hub': 'Illinois (Soy Belt)', 'causal_story': 'Heat/drought during pod-fill hurts soybean yield -> tighter supply -> price up on heat', 'hedge_role': None, 'options_eligible': False}, 'UNG': {'asset_class': 'energy', 'lat': 29.7604, 'lon': -95.3698, 'weather_hub': 'Houston (Energy/Gas Hub)', 'causal_story': 'Heat -> AC load -> power-gen gas demand up -> price up on heat (opposite mechanism to ag)', 'hedge_role': 'directional + hedge leg', 'options_eligible': True}, 'USO': {'asset_class': 'energy', 'lat': 29.7604, 'lon': -95.3698, 'weather_hub': 'Houston (Energy/Gas Hub)', 'causal_story': 'Correlated energy-complex exposure; also used as UNG hedge leg in stat-arb pair', 'hedge_role': 'directional + hedge leg', 'options_eligible': True}, 'XLU': {'asset_class': 'utilities', 'lat': 39.8283, 'lon': -98.5795, 'weather_hub': 'CONUS grid-load proxy', 'causal_story': 'Extreme heat/cold -> grid load up -> utility revenue/earnings tailwind -> price up on anomaly either direction', 'hedge_role': 'directional + hedge leg', 'options_eligible': True}, 'JETS': {'asset_class': 'airlines', 'lat': 41.9742, 'lon': -87.9073, 'weather_hub': "O'Hare (Weather-Delay Chokepoint)", 'causal_story': 'Extreme weather -> delays/cancellations + fuel-cost volatility -> price down on anomaly either direction', 'hedge_role': None, 'options_eligible': False}, 'SPY': {'asset_class': 'hedge_only', 'lat': None, 'lon': None, 'weather_hub': None, 'causal_story': 'No weather signal — pure market-beta hedge vehicle for the DeltaHedgedPortfolioHedger', 'hedge_role': 'primary market-beta hedge', 'options_eligible': True}, 'QQQ': {'asset_class': 'hedge_only', 'lat': None, 'lon': None, 'weather_hub': None, 'causal_story': 'No weather signal — secondary beta-hedge vehicle / cross-check against SPY hedge sizing', 'hedge_role': 'secondary market-beta hedge', 'options_eligible': True}, 'SH': {'asset_class': 'hedge_only', 'lat': None, 'lon': None, 'weather_hub': None, 'causal_story': '-1x inverse S&P 500 ETF: a long-only way to hold negative market beta when the account cannot short and options are unavailable or too expensive', 'hedge_role': 'inverse-ETF beta hedge (no margin/options needed)', 'options_eligible': False}, 'DBA': {'asset_class': 'arb_only', 'lat': None, 'lon': None, 'weather_hub': None, 'causal_story': 'Diversified ag-futures fund: WEAT/CORN/SOYB sit inside the same complex, so their spread to DBA is a stat-arb candidate with no weather claim attached', 'hedge_role': None, 'options_eligible': False}, 'XLE': {'asset_class': 'arb_only', 'lat': None, 'lon': None, 'weather_hub': None, 'causal_story': 'Energy equities vs crude: the USO/XLE spread is a stat-arb candidate with no weather claim attached', 'hedge_role': None, 'options_eligible': True}}
-DIRECTION_MAP = {'WEAT': {'direction_sign': 0, 'confidence': 0.0, 'min_p_value': None, 'n_obs': 264}, 'CORN': {'direction_sign': 0, 'confidence': 0.0, 'min_p_value': None, 'n_obs': 264}, 'SOYB': {'direction_sign': 0, 'confidence': 0.0, 'min_p_value': None, 'n_obs': 264}, 'UNG': {'direction_sign': 0, 'confidence': 0.0, 'min_p_value': None, 'n_obs': 264}, 'USO': {'direction_sign': 0, 'confidence': 0.0, 'min_p_value': None, 'n_obs': 264}, 'XLU': {'direction_sign': 0, 'confidence': 0.0, 'min_p_value': None, 'n_obs': 264}, 'JETS': {'direction_sign': 0, 'confidence': 0.0, 'min_p_value': None, 'n_obs': 264}}
+DIRECTION_MAP = {'WEAT': {'direction_sign': 0, 'confidence': 0.0, 'min_p_value': None, 'n_obs': 263}, 'CORN': {'direction_sign': 0, 'confidence': 0.0, 'min_p_value': None, 'n_obs': 263}, 'SOYB': {'direction_sign': 0, 'confidence': 0.0, 'min_p_value': None, 'n_obs': 263}, 'UNG': {'direction_sign': 0, 'confidence': 0.0, 'min_p_value': None, 'n_obs': 263}, 'USO': {'direction_sign': 0, 'confidence': 0.0, 'min_p_value': None, 'n_obs': 263}, 'XLU': {'direction_sign': 0, 'confidence': 0.0, 'min_p_value': None, 'n_obs': 263}, 'JETS': {'direction_sign': 0, 'confidence': 0.0, 'min_p_value': None, 'n_obs': 263}}
 CANDIDATE_PAIRS = [('WEAT', 'CORN'), ('CORN', 'SOYB'), ('WEAT', 'SOYB'), ('CORN', 'DBA'), ('UNG', 'USO'), ('USO', 'XLE'), ('JETS', 'USO')]
 ARB_UNIVERSE = {'pairs': [('WEAT', 'CORN', 'substitute grains; shared weather exposure but different hubs'), ('CORN', 'SOYB', 'crop-rotation substitutes; shared Midwest input costs'), ('WEAT', 'SOYB', 'grains complex; competing acreage'), ('CORN', 'DBA', 'CORN is a constituent-type exposure of the DBA ag basket'), ('UNG', 'USO', 'energy-complex co-movement'), ('USO', 'XLE', 'crude vs energy equities'), ('JETS', 'USO', 'airlines vs fuel cost (expect a NEGATIVE hedge ratio)')], 'arb_only_tickers': ['DBA', 'XLE']}
 
@@ -1474,30 +1482,53 @@ class CloudRunner:
 
     # -------------------------------------------------------------------- run
     def run(self, hours=5.5, scan_interval_seconds=3600):
+        """hours=None means CONTINUOUS: run until a graceful SIGTERM/SIGINT
+        (e.g. `systemctl stop`) or a Discord liquidation, never on a timer.
+        This is what the GCP always-on VM uses; GitHub Actions passes a
+        real `hours` and behaves exactly as before.
+
+        Flatten-on-exit rule, so a crash-restart loop (systemd `Restart=always`)
+        can't repeatedly flatten a book it never meant to touch:
+          * liquidated via Discord              -> already flattened, nothing to do
+          * bounded run (hours set)              -> ALWAYS flattens at the end,
+                                                     timer or crash, same as before
+          * continuous run, graceful stop signal -> flattens (this is the
+                                                     intentional "shut it down" path)
+          * continuous run, unexpected exception -> does NOT flatten; logs it,
+                                                     lets systemd restart with
+                                                     positions intact
+        """
+        continuous = hours is None
         print(f"Universe: {list(EXPANDED_UNIVERSE.keys())}")
+        print(f"Run mode: {'CONTINUOUS (until stopped)' if continuous else f'WINDOWED ({hours:.2f}h then flatten)'}"
+              f" | scan every {scan_interval_seconds}s | control poll every {self.poll_seconds}s")
         try:
             self.start_equity = float(self.client.get_account().portfolio_value)
         except Exception:
             self.start_equity = 0.0
-        self.notify_main.post(f"🚀 **Trading window started** | Universe: {list(EXPANDED_UNIVERSE.keys())} "
-                              f"| Starting equity: ${self.start_equity:,.2f}")
+        self.notify_main.post(f"🚀 **Trading {'session' if continuous else 'window'} started** | "
+                              f"Universe: {list(EXPANDED_UNIVERSE.keys())} "
+                              f"| Starting equity: ${self.start_equity:,.2f}"
+                              + ("" if continuous else f" | window: {hours:.2f}h"))
         if self.control.enabled:
             snap = self.snapshot()
             if snap:
-                self.control.open_panel(self._panel_text(snap))
+                self.control.open_panel(self._panel_text(snap, status='LIVE' if not continuous else 'LIVE (continuous)'))
         else:
             print("  ℹ [CONTROL] DISCORD_CONTROL_WEBHOOK_URL not set — no liquidation panel this run.")
 
-        end_time = time.time() + hours * 3600
+        end_time = None if continuous else time.time() + hours * 3600
         next_scan = 0.0
+        graceful_stop = False
+        crashed = False
         try:
-            while time.time() < end_time:
+            while end_time is None or time.time() < end_time:
                 if time.time() >= next_scan:
                     scan_started = time.time()
                     try:
                         self.trader.evaluate_and_trade_multi_asset()
                     except Exception as e:
-                        print(f"  [SCAN FAILED] {e} — continuing to next scan, not crashing the window.")
+                        print(f"  [SCAN FAILED] {e} — continuing to next scan, not crashing the {'session' if continuous else 'window'}.")
                     self.report(f"Scan {datetime.now().strftime('%H:%M:%S')}")
                     next_scan = scan_started + scan_interval_seconds
 
@@ -1505,29 +1536,68 @@ class CloudRunner:
                 if request and self.liquidate(request):
                     break
 
-                remaining = end_time - time.time()
-                if remaining <= 0:
-                    break
-                time.sleep(max(0.0, min(self.poll_seconds, remaining, next_scan - time.time())))
+                sleep_for = [self.poll_seconds, next_scan - time.time()]
+                if end_time is not None:
+                    remaining = end_time - time.time()
+                    if remaining <= 0:
+                        break
+                    sleep_for.append(remaining)
+                time.sleep(max(0.0, min(sleep_for)))
+        except KeyboardInterrupt:
+            # our SIGTERM/SIGINT handler (installed in run_from_env) raises this --
+            # an intentional, graceful shutdown request, not a crash.
+            graceful_stop = True
+            print("\n[SIGNAL] graceful stop requested — flattening and exiting.")
+        except Exception as e:
+            crashed = True
+            print(f"  [FATAL] unhandled error in the run loop: {e}")
         finally:
+            # Every step below is best-effort and independently guarded: a failure
+            # reporting the outcome (a Discord hiccup, a stale order id) must never
+            # itself raise and turn a clean, intentional shutdown into an unhandled
+            # crash -- that would corrupt the exact graceful-vs-crash distinction
+            # this method exists to make (systemd would then see "crashed" and NOT
+            # flatten next time, for a shutdown that actually completed fine).
             if self.liquidated:
                 print("Window ending early (liquidated on request).")
+            elif crashed and continuous:
+                print("Session ending after an unexpected error — NOT flattening: continuous mode assumes "
+                      "systemd (Restart=always) will bring the process back up with positions intact. "
+                      "Use the Discord control panel or the Alpaca dashboard if you need to close them by hand.")
             else:
-                print("Window ending. Flattening portfolio...")
+                print(("Session ending (graceful stop). " if continuous else "Window ending. ") + "Flattening portfolio...")
                 try:
                     self.client.close_all_positions(cancel_orders=True)
                     print("Portfolio flattened. Cloud worker shutting down cleanly.")
                 except Exception as e:
                     print(f"  [FLATTEN FAILED] {e} -- check open positions manually in the Alpaca dashboard.")
-            self.trader.poll_order_fills()
-            final = self.report("Final (post-flatten)")
+            try:
+                self.trader.poll_order_fills()
+            except Exception as e:
+                print(f"  [SHUTDOWN] poll_order_fills failed ({e}) — continuing shutdown.")
+            not_flattened = crashed and continuous and not self.liquidated
+            try:
+                final = self.report("Final (unexpected stop, not flattened)" if not_flattened else "Final (post-flatten)")
+            except Exception as e:
+                print(f"  [SHUTDOWN] final report() failed ({e}) — continuing shutdown.")
+                final = None
+            how = (f"liquidated at {self.liquidated['at']} UTC by {self.liquidated['user']} "
+                   f"({self.LIQUIDATE_LABELS[self.liquidated['kind']]})" if self.liquidated
+                   else "crashed, positions left open — restarting" if not_flattened
+                   else "graceful stop, portfolio flattened" if continuous
+                   else "window ended, portfolio flattened")
             if final and self.control.message_id:
-                how = (f"liquidated at {self.liquidated['at']} UTC by {self.liquidated['user']} "
-                       f"({self.LIQUIDATE_LABELS[self.liquidated['kind']]})" if self.liquidated
-                       else "window ended, portfolio flattened")
-                self.control.update_panel(self._panel_text(final, status=f"ENDED — {how}"))
-            self.notify_main.post("🛑 **Trading window ended** — "
-                                  + ("liquidated early on request." if self.liquidated else "portfolio flattened."))
+                try:
+                    self.control.update_panel(self._panel_text(final, status=f"ENDED — {how}"))
+                except Exception as e:
+                    print(f"  [SHUTDOWN] control panel update failed ({e}) — continuing shutdown.")
+            try:
+                self.notify_main.post(("🧯" if not_flattened else "🛑") + f" **Trading {'session' if continuous else 'window'} ended** — "
+                                      + ("liquidated early on request." if self.liquidated
+                                         else "crashed — positions left open, restarting." if not_flattened
+                                         else "portfolio flattened."))
+            except Exception as e:
+                print(f"  [SHUTDOWN] final Discord notification failed ({e}).")
 
 def build_live_stat_arb_signals(price_history, window_days=252):
     """Cointegration is tested on the trailing year of the history already
@@ -1554,38 +1624,55 @@ def run_from_env(client, hours=5.5, scan_interval_seconds=3600, poll_seconds=60)
                                  os.getenv('DISCORD_BOT_TOKEN'), os.getenv('DISCORD_ALLOWED_USER_IDS'))
     log_stream = DiscordLogStream(log_hook)
 
-    def _on_sigterm(signum, frame):        # workflow cancel -> still flatten in `finally`
+    def _on_sigterm(signum, frame):        # workflow cancel / systemctl stop / VM shutdown -> graceful flatten in `finally`
         raise KeyboardInterrupt()
-    try:
-        signal.signal(signal.SIGTERM, _on_sigterm)
-    except Exception:
-        pass
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(_sig, _on_sigterm)
+        except Exception:
+            pass
 
     log_stream.start()
     try:
         print(f"Cloud trading window started at {datetime.now().strftime('%Y-%m-%d %H:%M:%S UTC')}")
-        print("Downloading price history (signals, validation, stat-arb and hedge betas all use it)...")
-        history = build_price_history(sorted(EXPANDED_UNIVERSE.keys()))
-        signal_tickers = {t for t, i in EXPANDED_UNIVERSE.items() if i['asset_class'] != 'hedge_only'}
-        book = PriceSignalBook(history)
-        book.validate_all(signal_tickers)
-        print("Price-signal validation (rank-IC vs next-day return over the trailing ~5y; VALID = allowed to trade on its own):")
-        for line in book.summary_lines():
-            print(line)
-        stat_arb_signals, stat_arb_meta = build_live_stat_arb_signals(history)
-        hedger = BetaNeutralHedger()
-        betas = hedger.estimate_betas(history)
-        print(f"Hedge betas vs SPY (shrunk): { {t: round(b, 2) for t, b in betas.items()} }")
-        n_valid = sum(r['validated'] for recs in book.validation.values() for r in recs.values())
-        weather_valid = [t for t, d in DIRECTION_MAP.items() if d.get('direction_sign') and d.get('confidence', 0) >= MultiAssetClimateTrader.MIN_WEATHER_CONFIDENCE]
-        main_hook.post(f"🧭 **Signal status** | validated price signals: {n_valid} | weather-validated tickers: "
-                       f"{weather_valid or 'none'} | cointegrated names: {sorted(stat_arb_meta) or 'none'}")
-        trader = MultiAssetClimateTrader(
-            client, MultiSignalEngine(OptionsAwarePricingEngine(), anomaly_predictor=None),
-            hedger, DIRECTION_MAP, stat_arb_signals=stat_arb_signals, stat_arb_meta=stat_arb_meta,
-            price_book=book, betas=betas,
-            notifier=main_hook.post, api_key=os.getenv('ALPACA_API_KEY'),
-            api_secret=os.getenv('ALPACA_SECRET_KEY'))
+        try:
+            print("Downloading price history (signals, validation, stat-arb and hedge betas all use it)...")
+            history = build_price_history(sorted(EXPANDED_UNIVERSE.keys()))
+            signal_tickers = {t for t, i in EXPANDED_UNIVERSE.items() if i['asset_class'] != 'hedge_only'}
+            book = PriceSignalBook(history)
+            book.validate_all(signal_tickers)
+            print("Price-signal validation (rank-IC vs next-day return over the trailing ~5y; VALID = allowed to trade on its own):")
+            for line in book.summary_lines():
+                print(line)
+            stat_arb_signals, stat_arb_meta = build_live_stat_arb_signals(history)
+            hedger = BetaNeutralHedger()
+            betas = hedger.estimate_betas(history)
+            print(f"Hedge betas vs SPY (shrunk): { {t: round(b, 2) for t, b in betas.items()} }")
+            n_valid = sum(r['validated'] for recs in book.validation.values() for r in recs.values())
+            weather_valid = [t for t, d in DIRECTION_MAP.items() if d.get('direction_sign') and d.get('confidence', 0) >= MultiAssetClimateTrader.MIN_WEATHER_CONFIDENCE]
+            main_hook.post(f"🧭 **Signal status** | validated price signals: {n_valid} | weather-validated tickers: "
+                           f"{weather_valid or 'none'} | cointegrated names: {sorted(stat_arb_meta) or 'none'}")
+            trader = MultiAssetClimateTrader(
+                client, MultiSignalEngine(OptionsAwarePricingEngine(), anomaly_predictor=None),
+                hedger, DIRECTION_MAP, stat_arb_signals=stat_arb_signals, stat_arb_meta=stat_arb_meta,
+                price_book=book, betas=betas,
+                notifier=main_hook.post, api_key=os.getenv('ALPACA_API_KEY'),
+                api_secret=os.getenv('ALPACA_SECRET_KEY'))
+        except KeyboardInterrupt:
+            # SIGTERM/SIGINT arrived during startup (price history / cointegration /
+            # validation), before the trading loop -- and therefore before
+            # CloudRunner.run()'s own graceful-stop handling -- even exists yet.
+            # Still honour "graceful stop -> flatten": there may be positions left
+            # open from a PREVIOUS run of this same continuously-restarting service.
+            print("\n[SIGNAL] graceful stop requested during startup (before the trading loop began) — "
+                  "flattening any existing positions and exiting.")
+            try:
+                client.close_all_positions(cancel_orders=True)
+                print("Portfolio flattened (best effort) before exit.")
+            except Exception as e:
+                print(f"  [FLATTEN FAILED] {e} -- check open positions manually in the Alpaca dashboard.")
+            main_hook.post("🛑 **Stopped during startup** (graceful) — flattened any existing positions.")
+            return
         CloudRunner(client, trader, main_hook, control, poll_seconds).run(hours, scan_interval_seconds)
     finally:
         log_stream.stop()
@@ -1594,4 +1681,7 @@ def run_from_env(client, hours=5.5, scan_interval_seconds=3600, poll_seconds=60)
 OPTIONS_API_AVAILABLE = probe_options_api_surface()
 
 if __name__ == "__main__":
-    run_from_env(client, hours=float(os.getenv('WINDOW_HOURS') or '3.1666666666666665'))
+    _run_mode = (os.getenv('RUN_MODE') or 'window').strip().lower()
+    _hours = None if _run_mode == 'continuous' else float(os.getenv('WINDOW_HOURS') or '2.25')
+    _scan_interval = int(os.getenv('SCAN_INTERVAL_SECONDS') or '3600')
+    run_from_env(client, hours=_hours, scan_interval_seconds=_scan_interval)
