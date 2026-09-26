@@ -6,7 +6,7 @@ on:
       window_hours:
         description: 'Hours to trade before flattening & stopping (decimal, e.g. 5.5). Leave default to reuse what was set at deploy time.'
         required: false
-        default: '3.1667'
+        default: '2.2500'
   # US equities only trade 13:30-20:00 UTC (9:30-16:00 ET) while daylight time
   # is in force (until 1 Nov 2026), 14:30-21:00 UTC after. The bot places NO
   # orders while the market is closed, so trigger/schedule it inside that window,
