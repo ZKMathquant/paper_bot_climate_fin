@@ -1,23 +1,9 @@
 # ============================================================================
-# CLOUD MULTI-ASSET CLIMATE TRADER (autonomous cloud worker)
-# Everything below STRATEGY_CONFIG was copied verbatim from the backtested/
-# Granger-validated Colab session via inspect.getsource() — do not
-# hand-edit; change the notebook and redeploy instead.
-#
-# Runs in one of two modes, chosen entirely by env vars at process start
-# (same file, same code, either deployment target):
-#   RUN_MODE unset / "window"  -> GitHub Actions: trades for WINDOW_HOURS,
-#                                  flattens, exits (job would be killed at ~6h
-#                                  regardless, so this is designed around that)
-#   RUN_MODE="continuous"      -> GCP VM under systemd: runs until a graceful
-#                                  SIGTERM (systemctl stop), only flattening then
+# CLOUD ALPHA-STACK CLIMATE TRADER (v7) -- autonomous cloud worker, PAPER TRADING ONLY
+# Everything after the imports was copied verbatim from the tested Colab session. Do not hand-edit:
+# change the notebook and redeploy. Start-up self-tests gate trading (failure => exit 2, no orders).
 # ============================================================================
-import os
-import re
-import sys
-import time
-import threading
-import urllib.parse
+import os, re, sys, time, threading, urllib.parse
 import json as _json
 from datetime import datetime, timedelta, date
 from pathlib import Path
@@ -28,7 +14,7 @@ import numpy as np
 import pandas as pd
 import yfinance as yf
 from scipy.optimize import minimize
-from scipy.stats import spearmanr
+from scipy.stats import spearmanr, norm
 from statsmodels.tsa.stattools import coint
 from statsmodels.regression.linear_model import OLS
 from statsmodels.tools import add_constant
@@ -41,13 +27,15 @@ from alpaca.data.requests import StockLatestTradeRequest, OptionLatestQuoteReque
 
 API_KEY = os.getenv('ALPACA_API_KEY')
 API_SECRET = os.getenv('ALPACA_SECRET_KEY')
-client = TradingClient(API_KEY, API_SECRET, paper=True)  # paper trading only
+client = TradingClient(API_KEY, API_SECRET, paper=True) if API_KEY and API_SECRET else None  # paper only
 
 STRATEGY_CONFIG = {'window': 15, 'threshold': 1.0, 'qty': 5, 'allow_short': False}
-EXPANDED_UNIVERSE = {'WEAT': {'asset_class': 'agriculture', 'lat': 41.8781, 'lon': -87.6298, 'weather_hub': 'Chicago (Wheat Belt)', 'causal_story': 'Heat stress at flowering hurts wheat yield -> tighter supply -> price up on heat', 'hedge_role': None, 'options_eligible': False}, 'CORN': {'asset_class': 'agriculture', 'lat': 41.5868, 'lon': -93.625, 'weather_hub': 'Des Moines (Corn Belt)', 'causal_story': 'Heat/drought stress during pollination hurts corn yield -> tighter supply -> price up on heat', 'hedge_role': None, 'options_eligible': False}, 'SOYB': {'asset_class': 'agriculture', 'lat': 40.6331, 'lon': -89.3985, 'weather_hub': 'Illinois (Soy Belt)', 'causal_story': 'Heat/drought during pod-fill hurts soybean yield -> tighter supply -> price up on heat', 'hedge_role': None, 'options_eligible': False}, 'UNG': {'asset_class': 'energy', 'lat': 29.7604, 'lon': -95.3698, 'weather_hub': 'Houston (Energy/Gas Hub)', 'causal_story': 'Heat -> AC load -> power-gen gas demand up -> price up on heat (opposite mechanism to ag)', 'hedge_role': 'directional + hedge leg', 'options_eligible': True}, 'USO': {'asset_class': 'energy', 'lat': 29.7604, 'lon': -95.3698, 'weather_hub': 'Houston (Energy/Gas Hub)', 'causal_story': 'Correlated energy-complex exposure; also used as UNG hedge leg in stat-arb pair', 'hedge_role': 'directional + hedge leg', 'options_eligible': True}, 'XLU': {'asset_class': 'utilities', 'lat': 39.8283, 'lon': -98.5795, 'weather_hub': 'CONUS grid-load proxy', 'causal_story': 'Extreme heat/cold -> grid load up -> utility revenue/earnings tailwind -> price up on anomaly either direction', 'hedge_role': 'directional + hedge leg', 'options_eligible': True}, 'JETS': {'asset_class': 'airlines', 'lat': 41.9742, 'lon': -87.9073, 'weather_hub': "O'Hare (Weather-Delay Chokepoint)", 'causal_story': 'Extreme weather -> delays/cancellations + fuel-cost volatility -> price down on anomaly either direction', 'hedge_role': None, 'options_eligible': False}, 'SPY': {'asset_class': 'hedge_only', 'lat': None, 'lon': None, 'weather_hub': None, 'causal_story': 'No weather signal — pure market-beta hedge vehicle for the DeltaHedgedPortfolioHedger', 'hedge_role': 'primary market-beta hedge', 'options_eligible': True}, 'QQQ': {'asset_class': 'hedge_only', 'lat': None, 'lon': None, 'weather_hub': None, 'causal_story': 'No weather signal — secondary beta-hedge vehicle / cross-check against SPY hedge sizing', 'hedge_role': 'secondary market-beta hedge', 'options_eligible': True}, 'SH': {'asset_class': 'hedge_only', 'lat': None, 'lon': None, 'weather_hub': None, 'causal_story': '-1x inverse S&P 500 ETF: a long-only way to hold negative market beta when the account cannot short and options are unavailable or too expensive', 'hedge_role': 'inverse-ETF beta hedge (no margin/options needed)', 'options_eligible': False}, 'DBA': {'asset_class': 'arb_only', 'lat': None, 'lon': None, 'weather_hub': None, 'causal_story': 'Diversified ag-futures fund: WEAT/CORN/SOYB sit inside the same complex, so their spread to DBA is a stat-arb candidate with no weather claim attached', 'hedge_role': None, 'options_eligible': False}, 'XLE': {'asset_class': 'arb_only', 'lat': None, 'lon': None, 'weather_hub': None, 'causal_story': 'Energy equities vs crude: the USO/XLE spread is a stat-arb candidate with no weather claim attached', 'hedge_role': None, 'options_eligible': True}}
+EXPANDED_UNIVERSE = {'WEAT': {'asset_class': 'agriculture', 'lat': 41.8781, 'lon': -87.6298, 'weather_hub': 'Chicago (Wheat Belt)', 'causal_story': 'Heat stress at flowering hurts wheat yield -> tighter supply -> price up on heat', 'hedge_role': None, 'options_eligible': False}, 'CORN': {'asset_class': 'agriculture', 'lat': 41.5868, 'lon': -93.625, 'weather_hub': 'Des Moines (Corn Belt)', 'causal_story': 'Heat/drought stress during pollination hurts corn yield -> tighter supply -> price up on heat', 'hedge_role': None, 'options_eligible': False}, 'SOYB': {'asset_class': 'agriculture', 'lat': 40.6331, 'lon': -89.3985, 'weather_hub': 'Illinois (Soy Belt)', 'causal_story': 'Heat/drought during pod-fill hurts soybean yield -> tighter supply -> price up on heat', 'hedge_role': None, 'options_eligible': False}, 'UNG': {'asset_class': 'energy', 'lat': 29.7604, 'lon': -95.3698, 'weather_hub': 'Houston (Energy/Gas Hub)', 'causal_story': 'Heat -> AC load -> power-gen gas demand up -> price up on heat (opposite mechanism to ag)', 'hedge_role': 'directional + hedge leg', 'options_eligible': True}, 'USO': {'asset_class': 'energy', 'lat': 29.7604, 'lon': -95.3698, 'weather_hub': 'Houston (Energy/Gas Hub)', 'causal_story': 'Correlated energy-complex exposure; also used as UNG hedge leg in stat-arb pair', 'hedge_role': 'directional + hedge leg', 'options_eligible': True}, 'XLU': {'asset_class': 'utilities', 'lat': 39.8283, 'lon': -98.5795, 'weather_hub': 'CONUS grid-load proxy', 'causal_story': 'Extreme heat/cold -> grid load up -> utility revenue/earnings tailwind -> price up on anomaly either direction', 'hedge_role': 'directional + hedge leg', 'options_eligible': True}, 'JETS': {'asset_class': 'airlines', 'lat': 41.9742, 'lon': -87.9073, 'weather_hub': "O'Hare (Weather-Delay Chokepoint)", 'causal_story': 'Extreme weather -> delays/cancellations + fuel-cost volatility -> price down on anomaly either direction', 'hedge_role': None, 'options_eligible': False}, 'SPY': {'asset_class': 'hedge_only', 'lat': None, 'lon': None, 'weather_hub': None, 'causal_story': 'No weather signal — pure market-beta hedge vehicle for the DeltaHedgedPortfolioHedger', 'hedge_role': 'primary market-beta hedge', 'options_eligible': True}, 'QQQ': {'asset_class': 'hedge_only', 'lat': None, 'lon': None, 'weather_hub': None, 'causal_story': 'No weather signal — secondary beta-hedge vehicle / cross-check against SPY hedge sizing', 'hedge_role': 'secondary market-beta hedge', 'options_eligible': True}, 'SH': {'asset_class': 'hedge_only', 'lat': None, 'lon': None, 'weather_hub': None, 'causal_story': '-1x inverse S&P 500 ETF: a long-only way to hold negative market beta when the account cannot short and options are unavailable or too expensive', 'hedge_role': 'inverse-ETF beta hedge (no margin/options needed)', 'options_eligible': False}, 'DBA': {'asset_class': 'arb_only', 'lat': None, 'lon': None, 'weather_hub': None, 'causal_story': 'Diversified ag-futures fund: WEAT/CORN/SOYB sit inside the same complex, so their spread to DBA is a stat-arb candidate with no weather claim attached', 'hedge_role': None, 'options_eligible': False}, 'XLE': {'asset_class': 'arb_only', 'lat': None, 'lon': None, 'weather_hub': None, 'causal_story': 'Energy equities vs crude: the USO/XLE spread is a stat-arb candidate with no weather claim attached', 'hedge_role': None, 'options_eligible': True}, 'KRBN': {'asset_class': 'arb_only', 'lat': None, 'lon': None, 'weather_hub': None, 'causal_story': 'Carbon-allowance basket: error-correction vs EU gas / Brent / EURUSD (strategy 3)', 'hedge_role': None, 'options_eligible': False}, 'VST': {'asset_class': 'arb_only', 'lat': None, 'lon': None, 'weather_hub': None, 'causal_story': 'Merchant power generator: earnings leveraged to the clean spark spread (strategy 4)', 'hedge_role': None, 'options_eligible': True}, 'NRG': {'asset_class': 'arb_only', 'lat': None, 'lon': None, 'weather_hub': None, 'causal_story': 'Merchant power generator / retailer: spark-spread exposure (strategy 4)', 'hedge_role': None, 'options_eligible': True}}
 DIRECTION_MAP = {'WEAT': {'direction_sign': 0, 'confidence': 0.0, 'min_p_value': None, 'n_obs': 263}, 'CORN': {'direction_sign': 0, 'confidence': 0.0, 'min_p_value': None, 'n_obs': 263}, 'SOYB': {'direction_sign': 0, 'confidence': 0.0, 'min_p_value': None, 'n_obs': 263}, 'UNG': {'direction_sign': 0, 'confidence': 0.0, 'min_p_value': None, 'n_obs': 263}, 'USO': {'direction_sign': 0, 'confidence': 0.0, 'min_p_value': None, 'n_obs': 263}, 'XLU': {'direction_sign': 0, 'confidence': 0.0, 'min_p_value': None, 'n_obs': 263}, 'JETS': {'direction_sign': 0, 'confidence': 0.0, 'min_p_value': None, 'n_obs': 263}}
 CANDIDATE_PAIRS = [('WEAT', 'CORN'), ('CORN', 'SOYB'), ('WEAT', 'SOYB'), ('CORN', 'DBA'), ('UNG', 'USO'), ('USO', 'XLE'), ('JETS', 'USO')]
 ARB_UNIVERSE = {'pairs': [('WEAT', 'CORN', 'substitute grains; shared weather exposure but different hubs'), ('CORN', 'SOYB', 'crop-rotation substitutes; shared Midwest input costs'), ('WEAT', 'SOYB', 'grains complex; competing acreage'), ('CORN', 'DBA', 'CORN is a constituent-type exposure of the DBA ag basket'), ('UNG', 'USO', 'energy-complex co-movement'), ('USO', 'XLE', 'crude vs energy equities'), ('JETS', 'USO', 'airlines vs fuel cost (expect a NEGATIVE hedge ratio)')], 'arb_only_tickers': ['DBA', 'XLE']}
+ALPHA_CONFIG = {'roll_yield': {'enabled': True, 'haircut_start': -0.05, 'substitute_below': -0.1, 'min_size_mult': 0.25, 'min_beta_to_substitute': 0.4, 'proxy_window': 252, 'proxy_min_t': 1.0, 'curve_contracts': 3}, 'letf_decay': {'enabled': True, 'pairs': [('UCO', 'SCO', 'WTI crude +/-2x'), ('DIG', 'DUG', 'US oil & gas +/-2x'), ('BOIL', 'KOLD', 'natural gas +/-2x')], 'er_window': 20, 'er_enter': 0.25, 'er_exit': 0.45, 'vol_window': 20, 'vol_lookback': 252, 'max_hold': 20, 'stop_pct': 0.08, 'borrow_fee_ann': 0.08, 'cost_bps': 5.0, 'rebal_tol': 0.1, 'history_years': 3}, 'carbon_ect': {'enabled': True, 'target': 'KRBN', 'drivers': ['TTF=F', 'BZ=F', 'EURUSD=X'], 'window': 504, 'min_obs': 252, 'refit_every': 21, 'coint_p': 0.1, 'hl_min': 2.0, 'hl_max': 60.0, 'ecm_t_max': -3.0, 'one_way_cost_bps': 15.0, 'event_dates': [], 'event_pre_days': 1, 'event_post_days': 3}, 'spark_spread': {'enabled': True, 'power_csv': 'data/power_prices.csv', 'heat_rate': 7.0, 'carbon_intensity': 0.0, 'strike_K': 0.0, 'targets': ['VST', 'NRG'], 'window': 90}, 'partial_hedge': {'enabled': True, 'hedge_map': {'UNG': 'KOLD', 'UNL': 'KOLD', 'USO': 'SCO', 'USL': 'SCO', 'XLE': 'SCO'}, 'inverse_beta': {'KOLD': -2.0, 'SCO': -2.0}, 'alpha': 0.95, 'window': 250, 'min_r2': 0.2, 'cvar_budget_pct': 0.01, 'max_hedge_pct': 0.1, 'rebalance_band': 0.25}}
+ALPHA_AUX_TICKERS = ['USL', 'UNL', 'KOLD', 'SCO', 'UCO', 'DIG', 'BOIL', 'DUG']
 
 def generate_signal(temp_series, window=STRATEGY_CONFIG['window'], threshold=STRATEGY_CONFIG['threshold']):
     """
@@ -469,7 +457,7 @@ class SignalArbiter:
               dominance < CONFLICT_MARGIN       -> HOLD.            rule CONFLICT_STAND_ASIDE
               else winning side's group_score * dominance.          rule CONFLICT_RESOLVED_BY_EVIDENCE
     The caller then trades only if |score| >= its own score threshold."""
-    PRIORITY = ('stat_arb', 'weather', 'derivative', 'momentum', 'seasonal', 'mean_rev', 'nowcast')
+    PRIORITY = ('stat_arb', 'carbon_ect', 'spark', 'weather', 'derivative', 'momentum', 'seasonal', 'mean_rev', 'nowcast')
     MIN_VALUE = 0.35
     CONFLICT_MARGIN = 0.15
 
@@ -1199,6 +1187,1096 @@ class MultiAssetClimateTrader(IntradayClimateTrader):
                 if self._submit_stock_order('SPY', OrderSide.BUY, qty, f"hedge | {plan['reason']}"):
                     return
 
+class RollYieldEngine:
+    FUTURES_MAP = {
+        'USO':  {'root': 'CL', 'suffix': '.NYM', 'months': 'FGHJKMNQUVXZ', 'alt': 'USL'},
+        'UNG':  {'root': 'NG', 'suffix': '.NYM', 'months': 'FGHJKMNQUVXZ', 'alt': 'UNL'},
+        'WEAT': {'root': 'ZW', 'suffix': '.CBT', 'months': 'HKNUZ',        'alt': None},
+        'CORN': {'root': 'ZC', 'suffix': '.CBT', 'months': 'HKNUZ',        'alt': None},
+        'SOYB': {'root': 'ZS', 'suffix': '.CBT', 'months': 'FHKNQUX',      'alt': None},
+    }
+    MONTH_CODES = 'FGHJKMNQUVXZ'
+
+    def __init__(self, cfg=None):
+        self.cfg = dict(ALPHA_CONFIG['roll_yield'])
+        if cfg:
+            self.cfg.update(cfg)
+
+    # ---------------------------------------------------------------- curve
+    @staticmethod
+    def approx_expiry(root, year, month):
+        """Approximate last-trade date of the contract delivering in (year, month).
+        Business-day arithmetic only (no exchange holiday calendar) -> off by a day or two
+        at worst, which is <5% of a one-month contract spacing."""
+        d = lambda y, m, dd: np.datetime64(f'{y:04d}-{m:02d}-{dd:02d}')
+        if root == 'CL':     # 3 business days before the 25th of the PRIOR month
+            y, m = (year, month - 1) if month > 1 else (year - 1, 12)
+            out = np.busday_offset(d(y, m, 25), -3, roll='backward')
+        elif root == 'NG':   # 3 business days before the 1st of the delivery month
+            out = np.busday_offset(d(year, month, 1), -3, roll='backward')
+        else:                # grains: business day before the 15th of the delivery month
+            out = np.busday_offset(d(year, month, 15), -1, roll='backward')
+        return pd.Timestamp(out)
+
+    def curve_tickers(self, etf, asof=None, n=None):
+        spec = self.FUTURES_MAP[etf]
+        asof = pd.Timestamp(asof or datetime.now().date())
+        n = n or self.cfg['curve_contracts']
+        out, year = [], asof.year
+        for y in (year, year + 1, year + 2):
+            for code in spec['months']:
+                month = self.MONTH_CODES.index(code) + 1
+                exp = self.approx_expiry(spec['root'], y, month)
+                if exp > asof + pd.Timedelta(days=1):
+                    out.append((exp, f"{spec['root']}{code}{str(y)[-2:]}{spec['suffix']}"))
+        out.sort()
+        return out[:n]
+
+    @staticmethod
+    def _yf_last_close(ticker):
+        try:
+            h = yf.Ticker(ticker).history(period='7d')['Close'].dropna()
+            return float(h.iloc[-1]) if len(h) else None
+        except Exception:
+            return None
+
+    def fetch_curve(self, etf, asof=None, downloader=None):
+        """[(expiry, price), ...] for the next listed contracts; contracts that fail
+        to download are simply absent. `downloader(ticker)->float|None` is injectable."""
+        downloader = downloader or self._yf_last_close
+        curve = []
+        for exp, tkr in self.curve_tickers(etf, asof):
+            px = downloader(tkr)
+            if px and px > 0:
+                curve.append((exp, px))
+        return curve
+
+    @staticmethod
+    def roll_yield_from_curve(curve):
+        """Annualized roll yield from the two nearest listed contracts (None if unusable)."""
+        if len(curve) < 2:
+            return None
+        (t1, f1), (t2, f2) = curve[0], curve[1]
+        gap = (t2 - t1).days
+        if f1 <= 0 or f2 <= 0 or gap < 7:
+            return None
+        return float(np.log(f1 / f2) / (gap / 365.0))
+
+    # ---------------------------------------------------------------- proxy
+    def proxy_carry(self, front, strip, window=None):
+        """Trailing realized relative carry of front ETF vs strip ETF.
+        carry_ann = 252*mean(r_front - r_strip). Negative = front lags strip = contango drag.
+        t_stat = mean / (std/sqrt(n)): the proxy is ignored unless |t| >= proxy_min_t."""
+        window = window or self.cfg['proxy_window']
+        df = pd.concat([np.log(front).diff(), np.log(strip).diff()], axis=1, keys=['f', 's']).dropna().tail(window)
+        if len(df) < int(0.8 * window):
+            return None
+        d = df['f'] - df['s']
+        sd = float(d.std())
+        if sd <= 0:
+            return None
+        return {'carry_ann': float(252 * d.mean()), 't_stat': float(d.mean() / (sd / np.sqrt(len(d)))),
+                'n': int(len(d)), 'source': 'proxy'}
+
+    def beta_to_front(self, front, alt, window=250):
+        """OLS beta of the strip ETF's returns on the front ETF's: how much front-month
+        price sensitivity the strip ETF retains. (Strip ETFs move much less than front.)"""
+        df = pd.concat([front.pct_change(), alt.pct_change()], axis=1, keys=['f', 'a']).dropna().tail(window)
+        if len(df) < 60 or df['f'].var() <= 0:
+            return None
+        return float(df['a'].cov(df['f']) / df['f'].var())
+
+    # --------------------------------------------------------------- decide
+    def decide(self, ticker, score, carry):
+        """Overlay for a LONG entry. carry = {'carry_ann', ...} or None.
+        Returns {'action': proceed|haircut|substitute, 'symbol', 'size_mult', 'why'}."""
+        c = self.cfg
+        keep = {'action': 'proceed', 'symbol': ticker, 'size_mult': 1.0}
+        if not c.get('enabled', True) or score <= 0 or not carry or carry.get('carry_ann') is None:
+            return {**keep, 'why': 'no carry adjustment (bearish, disabled, or no carry data)'}
+        if carry.get('source') == 'proxy' and abs(carry.get('t_stat', 0.0)) < c['proxy_min_t']:
+            return {**keep, 'why': f"proxy carry {carry['carry_ann']:+.1%}/yr not significant (t={carry.get('t_stat', 0):+.1f}) — ignored"}
+        ry = carry['carry_ann']
+        if ry >= c['haircut_start']:
+            return {**keep, 'why': f'carry {ry:+.1%}/yr is above {c["haircut_start"]:.0%} — no adjustment'}
+        alt = self.FUTURES_MAP.get(ticker, {}).get('alt')
+        beta = carry.get('beta_alt')
+        if ry <= c['substitute_below'] and alt and beta is not None and beta >= c['min_beta_to_substitute']:
+            mult = float(min(2.0, 1.0 / max(beta, 0.25)))      # keep roughly equal price exposure
+            return {'action': 'substitute', 'symbol': alt, 'size_mult': mult,
+                    'why': f'carry {ry:+.1%}/yr <= {c["substitute_below"]:.0%}: hold {alt} (12-mo strip, beta {beta:.2f}) x{mult:.2f}'}
+        span = c['haircut_start'] - c['substitute_below']
+        frac = float(np.clip((c['haircut_start'] - ry) / span, 0.0, 1.0))
+        mult = 1.0 - frac * (1.0 - c['min_size_mult'])
+        why = f'carry {ry:+.1%}/yr: size x{mult:.2f}'
+        if alt and (beta is None or beta < c['min_beta_to_substitute']):
+            why += f' (no substitution: {alt} keeps too little sensitivity, beta={beta})'
+        return {'action': 'haircut', 'symbol': ticker, 'size_mult': mult, 'why': why}
+
+    # ------------------------------------------------------------- backtest
+    def rotation_returns(self, front, strip, window=None, enter_strip_below=None, exit_above=None, cost_bps=5.0):
+        """ETF-level 'optimum yield' backtest: hold FRONT unless trailing relative carry says
+        contango is steep, then hold STRIP; hysteresis between the two thresholds. The carry
+        estimate at day t uses returns through t-1 only (shifted), and a switch costs cost_bps
+        per leg. Returns DataFrame[rotation, hold_front, in_strip]."""
+        window = window or self.cfg['proxy_window']
+        enter_strip_below = self.cfg['substitute_below'] if enter_strip_below is None else enter_strip_below
+        exit_above = self.cfg['haircut_start'] if exit_above is None else exit_above
+        df = pd.concat([front, strip], axis=1, keys=['f', 's']).dropna()
+        rf, rs = df['f'].pct_change(), df['s'].pct_change()
+        carry = (np.log(df['f']).diff() - np.log(df['s']).diff()).rolling(window).mean() * 252
+        carry = carry.shift(1)
+        in_strip, state = [], False
+        for c in carry.values:
+            if np.isfinite(c):
+                if not state and c <= enter_strip_below:
+                    state = True
+                elif state and c >= exit_above:
+                    state = False
+            in_strip.append(state)
+        in_strip = pd.Series(in_strip, index=df.index)
+        ret = np.where(in_strip, rs, rf)
+        out = pd.DataFrame({'rotation': ret, 'hold_front': rf.values, 'in_strip': in_strip.values}, index=df.index).dropna()
+        switch = out['in_strip'].astype(int).diff().abs().fillna(0)
+        out['rotation'] = out['rotation'] - switch * 2 * cost_bps / 1e4
+        return out
+
+class LETFDecay:
+    @staticmethod
+    def pair_payoff_exact(r, b_long=2.0, b_short=-2.0):
+        """Exact payoff of shorting $1 of each LETF over a path of underlying daily simple returns."""
+        r = np.asarray(r, dtype=float)
+        return float(2.0 - np.prod(1.0 + b_long * r) - np.prod(1.0 + b_short * r))
+
+    @staticmethod
+    def pair_payoff_second_order(r):
+        """Eq. 1:  4 (V - u^2)."""
+        r = np.asarray(r, dtype=float)
+        V = float(np.sum(r ** 2))
+        u = float(np.sum(np.log1p(r)))
+        return 4.0 * (V - u ** 2)
+
+    @staticmethod
+    def expected_payoff_gbm(mu, T):
+        """Exact continuous-rebalancing expectation under GBM drift mu over horizon T (years):
+        E[2 - L+ - L-] = 2 - e^{2 mu T} - e^{-2 mu T}  <= 0  (zero at mu = 0). No free lunch."""
+        return float(2.0 - np.exp(2.0 * mu * T) - np.exp(-2.0 * mu * T))
+
+    @staticmethod
+    def build_letf(underlying_close, beta):
+        """Synthetic daily-rebalanced LETF price from an underlying close series."""
+        r = underlying_close.pct_change().fillna(0.0)
+        return 100.0 * (1.0 + beta * r).cumprod()
+
+    @staticmethod
+    def efficiency_ratio(close, n):
+        """Kaufman efficiency ratio on log price: |net move| / path length. 1 = straight trend, ~0 = chop."""
+        lp = np.log(close)
+        net = (lp - lp.shift(n)).abs()
+        path = lp.diff().abs().rolling(n).sum()
+        return net / (path + 1e-12)
+
+    @staticmethod
+    def regime_persistence_test(price_long, price_short, horizon=20, er_window=20):
+        """Does a choppy regime at entry predict a better pair payoff over the NEXT `horizon` days?
+        Non-overlapping blocks (no autocorrelation inflation). Returns {'ic','t_stat','n_blocks'}.
+        IC is rank corr of (-ER at block start) with realized pair payoff (Eq. 1 exact). Positive
+        IC = low ER at entry -> higher payoff = the regime timing works."""
+        px = pd.concat([price_long, price_short], axis=1, keys=['l', 's']).dropna()
+        er = LETFDecay.efficiency_ratio(px['l'], er_window)
+        rl, rs = px['l'].pct_change(), px['s'].pct_change()
+        xs, ys = [], []
+        for i in range(er_window + 1, len(px) - horizon, horizon):
+            e = er.iloc[i]
+            if not np.isfinite(e):
+                continue
+            Lp = float(np.prod(1 + rl.iloc[i + 1:i + 1 + horizon].values))
+            Lm = float(np.prod(1 + rs.iloc[i + 1:i + 1 + horizon].values))
+            xs.append(-e)
+            ys.append(2.0 - Lp - Lm)
+        n = len(xs)
+        if n < 8:
+            return {'ic': 0.0, 't_stat': 0.0, 'n_blocks': n}
+        ic = float(spearmanr(xs, ys)[0])
+        ic = 0.0 if not np.isfinite(ic) else ic
+        t = ic * np.sqrt((n - 2) / max(1 - ic ** 2, 1e-8))
+        return {'ic': round(ic, 3), 't_stat': round(float(t), 2), 'n_blocks': n}
+
+class DoubleShortBacktester:
+    """Day-by-day replay of the pair strategy on REAL LETF prices (long-leg +2x, short-leg -2x).
+    Convention matches the rest of the notebook: a decision made on the close of day t-1
+    is held through day t (no look-ahead). Return is expressed on the GROSS short notional
+    at entry (2 units); Reg-T margin would be ~1.5x that, so real return-on-capital is lower.
+      entry : ER_n <= er_enter  AND  realized vol >= its trailing-median
+      exit  : ER_n >= er_exit  OR  held >= max_hold  OR  loss >= stop_pct of gross
+      rebal : if the two short notionals drift apart by > rebal_tol, reset to equal dollars
+      costs : cost_bps per $ traded + borrow_fee_ann/252 per day on both legs' notional"""
+
+    def __init__(self, cfg=None):
+        self.cfg = dict(ALPHA_CONFIG['letf_decay'])
+        if cfg:
+            self.cfg.update(cfg)
+
+    def run(self, price_long, price_short):
+        c = self.cfg
+        px = pd.concat([price_long, price_short], axis=1, keys=['l', 's']).dropna()
+        rl, rs = px['l'].pct_change().fillna(0.0), px['s'].pct_change().fillna(0.0)
+        er = LETFDecay.efficiency_ratio(px['l'], c['er_window'])
+        vol = np.log(px['l']).diff().rolling(c['vol_window']).std() * np.sqrt(252)
+        vol_med = vol.rolling(c['vol_lookback'], min_periods=60).median()
+        fee_d, cost = c['borrow_fee_ann'] / 252.0, c['cost_bps'] / 1e4
+        rows, trades = [], []
+        in_pos, Nl, Ns, held, cum, entry_i = False, 1.0, 1.0, 0, 0.0, None
+        for i, (d, l_ret, s_ret) in enumerate(zip(px.index, rl.values, rs.values)):
+            pnl = 0.0
+            if in_pos:                                    # position set at close of t-1 earns day t
+                pnl = -(Nl * l_ret + Ns * s_ret) - fee_d * (Nl + Ns)
+                Nl *= (1.0 + l_ret)
+                Ns *= (1.0 + s_ret)
+                held += 1
+                if abs(Nl - Ns) / (Nl + Ns) > c['rebal_tol']:        # reset to equal dollars
+                    m = 0.5 * (Nl + Ns)
+                    pnl -= cost * (abs(Nl - m) + abs(Ns - m))
+                    Nl = Ns = m
+                cum += pnl
+                e, v = er.iloc[i], vol.iloc[i]
+                stop = cum / 2.0 <= -c['stop_pct']
+                if (np.isfinite(e) and e >= c['er_exit']) or held >= c['max_hold'] or stop:
+                    pnl -= cost * (Nl + Ns)
+                    trades.append({'entry': px.index[entry_i], 'exit': d, 'days': held,
+                                   'pnl_pct_gross': (cum - cost * (Nl + Ns)) / 2.0,
+                                   'why': 'stop' if stop else ('max_hold' if held >= c['max_hold'] else 'er_exit')})
+                    in_pos, Nl, Ns, held, cum, entry_i = False, 1.0, 1.0, 0, 0.0, None
+            else:
+                e, v, vm = er.iloc[i], vol.iloc[i], vol_med.iloc[i]
+                if np.isfinite(e) and np.isfinite(v) and np.isfinite(vm) and e <= c['er_enter'] and v >= vm:
+                    in_pos, Nl, Ns, held, cum, entry_i = True, 1.0, 1.0, 0, 0.0, i
+                    pnl -= cost * 2.0
+                    cum += -cost * 2.0
+            rows.append((d, pnl / 2.0, in_pos))
+        out = pd.DataFrame(rows, columns=['date', 'ret', 'in_pos']).set_index('date')
+        return out, pd.DataFrame(trades)
+
+    @staticmethod
+    def metrics(out, trades):
+        r = out['ret']
+        eq = (1 + r).cumprod()
+        total = float(eq.iloc[-1] - 1)
+        ann_vol = float(r.std() * np.sqrt(252))
+        yrs = max(len(r) / 252.0, 1e-9)
+        ann = float((1 + total) ** (1 / yrs) - 1) if total > -1 else -1.0
+        dd = float(((eq - eq.cummax()) / eq.cummax()).min())
+        m = {'Total Return (%)': total * 100, 'Annualized Return (%)': ann * 100,
+             'Annualized Volatility (%)': ann_vol * 100,
+             'Sharpe Ratio': (ann - 0.04) / (ann_vol + 1e-8) if ann_vol > 0 else 0.0,
+             'Max Drawdown (%)': dd * 100, 'Days Invested (%)': float(out['in_pos'].mean() * 100),
+             'Trades': int(len(trades))}
+        if len(trades):
+            m['Win Rate (%)'] = float((trades['pnl_pct_gross'] > 0).mean() * 100)
+            m['Worst Trade (%)'] = float(trades['pnl_pct_gross'].min() * 100)
+        return m
+
+class DoubleShortSleeve:
+    """Deterministic SHADOW ledger for every configured LETF pair: replays the backtester over the
+    trailing history and reports the state the strategy would be in today. Places NO orders."""
+
+    def __init__(self, cfg=None):
+        self.cfg = dict(ALPHA_CONFIG['letf_decay'])
+        if cfg:
+            self.cfg.update(cfg)
+        self.bt = DoubleShortBacktester(self.cfg)
+
+    @staticmethod
+    def tradable_check(client, symbols):
+        """Would a LIVE version even be possible? Reads Alpaca's shortable / easy_to_borrow flags.
+        Never raises -- a failed probe just reports 'unknown'."""
+        out = {}
+        for s in symbols:
+            try:
+                a = client.get_asset(s)
+                out[s] = {'shortable': bool(getattr(a, 'shortable', False)),
+                          'easy_to_borrow': bool(getattr(a, 'easy_to_borrow', False))}
+            except Exception:
+                out[s] = {'shortable': None, 'easy_to_borrow': None}
+        return out
+
+    def ledger_lines(self, history, client=None):
+        lines = []
+        for long_t, short_t, label in self.cfg['pairs']:
+            if long_t not in history or short_t not in history:
+                lines.append(f"  {long_t}/{short_t} ({label}): no price history — skipped")
+                continue
+            pl, ps = history[long_t].dropna(), history[short_t].dropna()
+            out, trades = self.bt.run(pl, ps)
+            if len(out) < 120:
+                lines.append(f"  {long_t}/{short_t}: only {len(out)} days of history — skipped")
+                continue
+            m = self.bt.metrics(out, trades)
+            test = LETFDecay.regime_persistence_test(pl, ps, horizon=self.cfg['max_hold'], er_window=self.cfg['er_window'])
+            state = 'IN POSITION (shadow)' if bool(out['in_pos'].iloc[-1]) else 'flat'
+            flag = ''
+            if client is not None:
+                chk = self.tradable_check(client, [long_t, short_t])
+                flag = ' | borrow: ' + ', '.join(f"{s}={'ok' if v['shortable'] and v['easy_to_borrow'] else 'HARD/NO' if v['shortable'] is not None else '?'}" for s, v in chk.items())
+            lines.append(f"  {long_t}/{short_t} ({label}): {state} | replay {m['Total Return (%)']:+.1f}% on gross, "
+                         f"Sharpe {m['Sharpe Ratio']:.2f}, maxDD {m['Max Drawdown (%)']:.1f}%, {m['Trades']} trades | "
+                         f"regime-timing IC {test['ic']:+.2f} (t={test['t_stat']:+.1f}, n={test['n_blocks']}){flag}")
+        return lines
+
+class OUSwitching:
+    def __init__(self, beta=0.995, n=181, xmax=4.5, tol=1e-10, max_iter=40000):
+        self.beta, self.n, self.xmax, self.tol, self.max_iter = beta, n, xmax, tol, max_iter
+
+    def solve(self, phi, cost, hold_cost=0.0):
+        """Returns {'entry': z_e (<0), 'exit': z_x, 'iters': k, 'converged': bool}."""
+        phi = float(np.clip(phi, 0.0, 0.999))
+        s = np.sqrt(max(1.0 - phi ** 2, 1e-6))
+        x = np.linspace(-self.xmax, self.xmax, self.n)
+        P = np.exp(-0.5 * ((x[None, :] - phi * x[:, None]) / s) ** 2)
+        P /= P.sum(axis=1, keepdims=True)
+        gain = P @ x - x - hold_cost                       # expected one-step P&L of being long
+        A = np.zeros(self.n)
+        B = np.zeros(self.n)
+        converged, k = False, 0
+        for k in range(1, self.max_iter + 1):
+            B_new = np.maximum(gain + self.beta * (P @ B), A - cost)
+            A_new = np.maximum(self.beta * (P @ A), B_new - cost)
+            gap = max(np.max(np.abs(B_new - B)), np.max(np.abs(A_new - A)))
+            A, B = A_new, B_new
+            if gap < self.tol:
+                converged = True
+                break
+        wait, hold = self.beta * (P @ A), gain + self.beta * (P @ B)
+        enter = (B - cost) > wait + 1e-9                   # entering strictly beats waiting
+        leave = (A - cost) > hold + 1e-9                   # exiting strictly beats holding
+        z_e = float(x[enter].max()) if enter.any() else float('-inf')
+        z_x = float(x[leave].min()) if leave.any() else float('inf')
+        return {'entry': z_e, 'exit': z_x, 'iters': k, 'converged': converged}
+
+    @staticmethod
+    def apply_band(z, entry, exit_):
+        """Stateful replay: +1 (long) after z <= entry until z >= exit; -1 (short) mirror image
+        (entry -> -entry, exit -> -exit); else 0. Deterministic, so a stateless cloud run can
+        rebuild today's state from history."""
+        state, out = 0, []
+        for v in np.asarray(z, dtype=float):
+            if np.isfinite(v):
+                if state == 0:
+                    if v <= entry:
+                        state = 1
+                    elif v >= -entry:
+                        state = -1
+                elif state == 1 and v >= exit_:
+                    state = 0
+                elif state == -1 and v <= -exit_:
+                    state = 0
+            out.append(state)
+        return np.array(out)
+
+    @staticmethod
+    def simulate_pnl(phi, cost, entry, exit_, n=200000, seed=7):
+        """Average net P&L per step of a long-only band policy on a simulated z-process."""
+        g = np.random.default_rng(seed)
+        s = np.sqrt(1 - phi ** 2)
+        eps = g.normal(size=n)
+        z, pos, pnl = 0.0, 0, 0.0
+        for e in eps:
+            z_new = phi * z + s * e
+            if pos:
+                pnl += z_new - z
+            z = z_new
+            if pos == 0 and z <= entry:
+                pos, pnl = 1, pnl - cost
+            elif pos == 1 and z >= exit_:
+                pos, pnl = 0, pnl - cost
+        return pnl / n
+
+class CrossHedger:
+    def __init__(self, cfg=None):
+        self.cfg = dict(ALPHA_CONFIG['partial_hedge'])
+        if cfg:
+            self.cfg.update(cfg)
+
+    @staticmethod
+    def empirical_cvar(losses, alpha=0.95):
+        """Mean of the worst (1-alpha) share of losses (positive = loss)."""
+        l = np.sort(np.asarray(losses, dtype=float))
+        k = max(1, int(np.ceil((1.0 - alpha) * len(l))))
+        return float(l[-k:].mean())
+
+    def plan(self, notionals, rets, portfolio_value, held_hedge=None):
+        """notionals: {ticker: signed $ position} (long > 0); rets: DataFrame of daily simple
+        returns with columns for core tickers and hedge instruments; held_hedge: {sym: $ held}.
+        Returns a dict (see keys) -- 'targets' maps hedge symbol -> target $ notional."""
+        c = self.cfg
+        rets = rets.tail(c['window'])
+        out = {'targets': {}, 'lambda': 0.0, 'cvar_unhedged': 0.0, 'cvar_hedged': 0.0,
+               'budget': c['cvar_budget_pct'] * portfolio_value, 'breached': False,
+               'decay_cost_ann': 0.0, 'reason': ''}
+        core = {t: n for t, n in notionals.items() if n > 0 and t in rets.columns}
+        if not core or portfolio_value <= 0:
+            out['reason'] = 'no long core positions to hedge'
+            return out
+        pnl_core = sum(n * rets[t] for t, n in core.items())
+        H = {}
+        for t, n in core.items():
+            b = c['hedge_map'].get(t)
+            if not b or b not in rets.columns:
+                continue
+            pair = rets[[t, b]].dropna()
+            if len(pair) < 60 or pair[b].var() <= 0:
+                continue
+            beta_ab = pair[t].cov(pair[b]) / pair[b].var()
+            r2 = float(pair[t].corr(pair[b]) ** 2)
+            h = -beta_ab                                    # $ of B per $ of A
+            if h <= 0 or r2 < c['min_r2']:
+                continue                                    # would need a short, or too weakly related
+            H[b] = H.get(b, 0.0) + h * n
+        out['cvar_unhedged'] = self.empirical_cvar(-pnl_core.dropna().values, c['alpha'])
+        if not H:
+            out['reason'] = 'no hedge instrument with a long-only-feasible, sufficiently correlated hedge'
+            out['cvar_hedged'] = out['cvar_unhedged']
+            return out
+        pnl_hedge = sum(h * rets[b] for b, h in H.items())
+        df = pd.concat([pnl_core, pnl_hedge], axis=1, keys=['c', 'h']).dropna()
+        cvar = lambda lam: self.empirical_cvar(-(df['c'] + lam * df['h']).values, c['alpha'])
+        grid = np.linspace(0.0, 1.0, 21)
+        vals = np.array([cvar(l) for l in grid])
+        if vals[0] <= out['budget']:
+            lam, out['reason'] = 0.0, 'tail risk already inside the CVaR budget — no hedge'
+        else:
+            ok = np.where(vals <= out['budget'])[0]
+            if len(ok):
+                lam = float(grid[ok[0]])                    # smallest lambda meeting the budget
+                out['reason'] = f'smallest lambda={lam:.2f} meeting the CVaR budget'
+            else:
+                lam = float(grid[int(np.argmin(vals))])
+                out['breached'] = True
+                out['reason'] = f'CVaR budget NOT reachable with these instruments; using lambda={lam:.2f} (best available)'
+        cap = c['max_hedge_pct'] * portfolio_value
+        gross = lam * sum(H.values())
+        if gross > cap and gross > 0:
+            lam *= cap / gross
+            out['reason'] += f' | scaled to the {c["max_hedge_pct"]:.0%}-of-equity hedge cap'
+        out['lambda'] = lam
+        out['cvar_hedged'] = cvar(lam)
+        if out['cvar_hedged'] > out['budget'] * 1.0001:      # also catches shortfall caused by the notional cap
+            out['breached'] = True
+        out['targets'] = {b: lam * h for b, h in H.items()}
+        for b, tgt in out['targets'].items():
+            beta_b = c['inverse_beta'].get(b, -1.0)
+            sig2 = float(rets[b].var() * 252)
+            out['decay_cost_ann'] += tgt * ((beta_b ** 2 - beta_b) / 2.0) * sig2
+        return out
+
+class CarbonEquilibriumEngine:
+    def __init__(self, cfg=None):
+        self.cfg = dict(ALPHA_CONFIG['carbon_ect'])
+        if cfg:
+            self.cfg.update(cfg)
+
+    # ---------------------------------------------------------------- ridge
+    @staticmethod
+    def _fit_params(X, y, alpha_rel):
+        xmu, xsd = X.mean(axis=0), X.std(axis=0)
+        xsd = np.where(xsd < 1e-12, 1.0, xsd)
+        ymu = float(y.mean())
+        Z = (X - xmu) / xsd
+        n, k = Z.shape
+        beta = np.linalg.solve(Z.T @ Z + alpha_rel * n * np.eye(k), Z.T @ (y - ymu))
+        return {'xmu': xmu, 'xsd': xsd, 'ymu': ymu, 'beta': beta, 'alpha_rel': alpha_rel}
+
+    @staticmethod
+    def _predict(p, X):
+        return p['ymu'] + ((X - p['xmu']) / p['xsd']) @ p['beta']
+
+    def _select_alpha(self, X, y, grid=(1e-4, 1e-3, 1e-2, 1e-1, 1.0), folds=3):
+        """Expanding-window forward CV (never trains on the future of the fold it scores)."""
+        n, best = len(y), (np.inf, grid[0])
+        for a in grid:
+            errs = []
+            for f in range(1, folds + 1):
+                cut, end = int(n * f / (folds + 1)), int(n * (f + 1) / (folds + 1))
+                if cut < 40 or end - cut < 10:
+                    continue
+                p = self._fit_params(X[:cut], y[:cut], a)
+                errs.append(float(np.mean((y[cut:end] - self._predict(p, X[cut:end])) ** 2)))
+            if errs and np.mean(errs) < best[0]:
+                best = (float(np.mean(errs)), a)
+        return best[1]
+
+    # ------------------------------------------------------------ one fit
+    def _fit_all(self, df):
+        """df columns: 'y' then drivers (all logs). Returns params + diagnostics."""
+        c = self.cfg
+        X, y = df.drop(columns='y').values, df['y'].values
+        a = self._select_alpha(X, y)
+        p = self._fit_params(X, y, a)
+        ect = y - self._predict(p, X)
+        ect_mu, ect_sd = float(ect.mean()), float(ect.std() + 1e-12)
+        out = {'params': p, 'ect': pd.Series(ect, index=df.index), 'ect_mu': ect_mu, 'ect_sd': ect_sd,
+               'coint_p': 1.0, 'half_life': np.inf, 'phi': 1.0, 'ecm_g': 0.0, 'ecm_t': 0.0}
+        try:
+            out['coint_p'] = float(coint(y, X, trend='c')[1])
+        except Exception:
+            pass
+        e = ect - ect_mu
+        den = float(np.sum(e[:-1] ** 2))
+        if den > 0:
+            kappa = float(np.sum(np.diff(e) * e[:-1]) / den)
+            phi = 1.0 + kappa
+            out['phi'] = phi
+            if 0.0 < phi < 1.0:
+                out['half_life'] = float(-np.log(2.0) / np.log(phi))
+        try:
+            dX = pd.DataFrame(X, index=df.index, columns=df.columns[1:]).diff().add_prefix('d_')
+            dy = pd.Series(y, index=df.index).diff()
+            reg = pd.concat([dy.rename('dy'), pd.Series(ect, index=df.index).shift(1).rename('ect_lag'),
+                             dy.shift(1).rename('dy_lag'), dX], axis=1).dropna()
+            fit = OLS(reg['dy'], add_constant(reg.drop(columns='dy'))).fit()
+            out['ecm_g'], out['ecm_t'] = float(fit.params['ect_lag']), float(fit.tvalues['ect_lag'])
+        except Exception:
+            pass
+        return out
+
+    def prepare(self, target_close, driver_closes):
+        """Align on the target's trading days; drivers forward-filled up to 3 days (different
+        holiday calendars), then rows with any gap dropped. All in logs."""
+        cols = {'y': np.log(target_close.astype(float))}
+        for k, s in driver_closes.items():
+            s = s.astype(float)
+            cols[k] = np.log(s[s > 0]).reindex(target_close.index).ffill(limit=3)
+        return pd.DataFrame(cols).dropna()
+
+    # --------------------------------------------------- walk-forward OOS
+    def walk_forward(self, df):
+        """Out-of-sample signal: at each refit date t the model sees rows < t only; its parameters
+        (and ECT mean/sd) are then frozen for the next `refit_every` rows."""
+        c = self.cfg
+        n = len(df)
+        sig = pd.Series(np.nan, index=df.index)
+        diag = []
+        X, y = df.drop(columns='y').values, df['y'].values
+        for t in range(c['min_obs'], n, c['refit_every']):
+            fit = self._fit_all(df.iloc[max(0, t - c['window']):t])
+            te = slice(t, min(t + c['refit_every'], n))
+            ect = y[te] - self._predict(fit['params'], X[te])
+            sig.iloc[te] = np.clip(-((ect - fit['ect_mu']) / fit['ect_sd']) / 2.0, -1, 1)
+            diag.append({'date': df.index[t], 'coint_p': fit['coint_p'], 'half_life': fit['half_life'], 'ecm_t': fit['ecm_t']})
+        return sig, (pd.DataFrame(diag).set_index('date') if diag else pd.DataFrame())
+
+    def event_active(self, asof=None):
+        c = self.cfg
+        asof = pd.Timestamp(asof or datetime.now().date())
+        for d in c['event_dates']:
+            d = pd.Timestamp(d)
+            if d - pd.Timedelta(days=c['event_pre_days']) <= asof <= d + pd.Timedelta(days=c['event_post_days']):
+                return True
+        return False
+
+    # ----------------------------------------------------------- evaluate
+    def evaluate(self, target_close, driver_closes, asof=None):
+        """Full pipeline -> the record the arbiter / trader consumes. Never raises."""
+        c = self.cfg
+        rec = {'validated': False, 'confidence': 0.0, 'value': 0.0, 'z': float('nan'), 'state': 0,
+               'halted': False, 'reasons': [], 'band': None, 'ic': 0.0, 't_stat': 0.0}
+        try:
+            df = self.prepare(target_close, driver_closes)
+            if len(df) < c['min_obs'] + 2 * c['refit_every']:
+                rec['reasons'].append(f"only {len(df)} aligned rows (need {c['min_obs'] + 2 * c['refit_every']})")
+                return rec
+            live = self._fit_all(df.tail(c['window']))
+            oos, diag = self.walk_forward(df)
+            fwd = target_close.pct_change().shift(-1).reindex(oos.index)
+            val = SignalValidator().validate(oos.dropna(), fwd)
+            rec.update({'coint_p': live['coint_p'], 'half_life': live['half_life'], 'ecm_t': live['ecm_t'],
+                        'ic': val['ic'], 't_stat': val['t_stat'], 'n_oos': val['n']})
+            if live['coint_p'] > c['coint_p']:
+                rec['reasons'].append(f"Engle-Granger p={live['coint_p']:.3f} > {c['coint_p']}")
+            if not (c['hl_min'] <= live['half_life'] <= c['hl_max']):
+                rec['reasons'].append(f"half-life {live['half_life']:.1f}d outside [{c['hl_min']}, {c['hl_max']}]")
+            if not (live['ecm_g'] < 0 and live['ecm_t'] <= c['ecm_t_max']):
+                rec['reasons'].append(f"ECM adjustment t={live['ecm_t']:.2f} (need <= {c['ecm_t_max']})")
+            if not val['validated']:
+                rec['reasons'].append(f"walk-forward OOS IC {val['ic']:+.3f}, t={val['t_stat']:+.1f} failed validation")
+            rec['validated'] = not rec['reasons']
+            rec['confidence'] = float(val['confidence']) if rec['validated'] else 0.0
+            z_series = (live['ect'] - live['ect_mu']) / live['ect_sd']
+            rec['z'] = float(z_series.iloc[-1])
+            if np.isfinite(live['phi']) and 0 < live['phi'] < 1:
+                cost_z = (c['one_way_cost_bps'] / 1e4) / live['ect_sd']
+                band = OUSwitching().solve(live['phi'], cost_z)
+                rec['band'] = {k: band[k] for k in ('entry', 'exit')}
+                rec['state'] = int(OUSwitching.apply_band(z_series.values, band['entry'], band['exit'])[-1])
+            else:
+                rec['state'] = 0
+            raw = float(np.clip(-rec['z'] / 2.0, -1, 1))
+            rec['value'] = raw if rec['state'] != 0 and np.sign(raw) == rec['state'] else 0.0
+            rec['halted'] = self.event_active(asof)
+            if rec['halted']:
+                rec['reasons'].append('inside an EU-ETS/MSR event window — halted')
+            rec['elasticities'] = {k: float(b / s) for k, b, s in zip(df.columns[1:], live['params']['beta'], live['params']['xsd'])}
+        except Exception as e:
+            rec['reasons'].append(f'engine error: {e}')
+        return rec
+
+class SparkSpreadEngine:
+    def __init__(self, cfg=None):
+        self.cfg = dict(ALPHA_CONFIG['spark_spread'])
+        if cfg:
+            self.cfg.update(cfg)
+
+    # -------------------------------------------------------------- pricing
+    @staticmethod
+    def fuel_basket(Fg, Fc, hg, hc, sg, sc, rho_gc, se, rho_eg, rho_ec):
+        Ff = hg * Fg + hc * Fc
+        wg, wc = hg * Fg / Ff, hc * Fc / Ff
+        var_f = wg ** 2 * sg ** 2 + wc ** 2 * sc ** 2 + 2 * wg * wc * rho_gc * sg * sc
+        sf = float(np.sqrt(max(var_f, 1e-12)))
+        rho_ef = float(np.clip((wg * sg * rho_eg + wc * sc * rho_ec) / sf, -0.999, 0.999))
+        return Ff, sf, rho_ef
+
+    @staticmethod
+    def kirk_call(Fe, Ff, K, se, sf, rho, T, r=0.0):
+        """Call on (F_e - F_f - K). K=0 -> Margrabe."""
+        if T <= 0:
+            return float(max(Fe - Ff - K, 0.0))
+        w = Ff / (Ff + K)
+        s_eff = float(np.sqrt(max(se ** 2 - 2 * rho * se * sf * w + (sf * w) ** 2, 1e-12)))
+        d1 = (np.log(Fe / (Ff + K)) + 0.5 * s_eff ** 2 * T) / (s_eff * np.sqrt(T))
+        d2 = d1 - s_eff * np.sqrt(T)
+        return float(np.exp(-r * T) * (Fe * norm.cdf(d1) - (Ff + K) * norm.cdf(d2)))
+
+    def clean_spark_call(self, Fe, Fg, Fc, hg, hc, K, se, sg, sc, rho_eg, rho_ec, rho_gc, T, r=0.0):
+        if hc * Fc <= 0:                                  # no carbon leg (US): plain gas leg
+            Ff, sf, rho_ef = hg * Fg, sg, rho_eg
+        else:
+            Ff, sf, rho_ef = self.fuel_basket(Fg, Fc, hg, hc, sg, sc, rho_gc, se, rho_eg, rho_ec)
+        return self.kirk_call(Fe, Ff, K, se, sf, rho_ef, T, r)
+
+    @staticmethod
+    def mc_clean_spark_call(Fe, Fg, Fc, hg, hc, K, se, sg, sc, rho_eg, rho_ec, rho_gc, T, r=0.0, n=400000, seed=11):
+        """Independent Monte Carlo price on correlated GBM (forwards are martingales)."""
+        C = np.array([[1, rho_eg, rho_ec], [rho_eg, 1, rho_gc], [rho_ec, rho_gc, 1]], dtype=float)
+        L = np.linalg.cholesky(C)
+        Z = np.random.default_rng(seed).normal(size=(n, 3)) @ L.T
+        s = np.array([se, sg, sc])
+        S = np.array([Fe, Fg, Fc]) * np.exp(-0.5 * s ** 2 * T + s * np.sqrt(T) * Z)
+        pay = np.maximum(S[:, 0] - hg * S[:, 1] - hc * S[:, 2] - K, 0.0)
+        disc = np.exp(-r * T)
+        return float(disc * pay.mean()), float(disc * pay.std() / np.sqrt(n))
+
+    def greeks(self, Fe, Fg, Fc, hg, hc, K, se, sg, sc, rho_eg, rho_ec, rho_gc, T, r=0.0, bump=0.01):
+        """Central finite-difference deltas: $ per $ move in each forward. For a long spark-spread
+        position hedge with -delta_g gas and -delta_c carbon per unit of power delta."""
+        f = lambda e, g, c: self.clean_spark_call(e, g, c, hg, hc, K, se, sg, sc, rho_eg, rho_ec, rho_gc, T, r)
+        d = {}
+        for name, (e, g, c) in {'power': (1, 0, 0), 'gas': (0, 1, 0), 'carbon': (0, 0, 1)}.items():
+            up = f(Fe * (1 + bump * e), Fg * (1 + bump * g), Fc * (1 + bump * c))
+            dn = f(Fe * (1 - bump * e), Fg * (1 - bump * g), Fc * (1 - bump * c))
+            base = {'power': Fe, 'gas': Fg, 'carbon': Fc}[name]
+            d[name] = (up - dn) / (2 * bump * base) if base > 0 else 0.0
+        return d
+
+    @staticmethod
+    def intrinsic(Pe, Pg, Pc, hg, hc, K):
+        return Pe - hg * Pg - hc * Pc - K
+
+    # --------------------------------------------------------------- signal
+    @staticmethod
+    def load_power_series(path):
+        """date,power[,gas][,carbon] CSV -> DataFrame indexed by date, or None if absent/unusable."""
+        try:
+            df = pd.read_csv(path, parse_dates=['date']).set_index('date').sort_index()
+            return df if 'power' in df.columns and len(df) >= 60 else None
+        except Exception:
+            return None
+
+    def spark_series(self, power_df, gas_close=None):
+        c = self.cfg
+        gas = power_df['gas'] if 'gas' in power_df.columns else gas_close
+        if gas is None:
+            return None
+        carbon = power_df['carbon'] if 'carbon' in power_df.columns else 0.0
+        df = pd.concat([power_df['power'], gas.reindex(power_df.index).ffill(limit=3)], axis=1, keys=['p', 'g'])
+        if not isinstance(carbon, float):
+            df['c'] = carbon
+        else:
+            df['c'] = 0.0
+        df = df.dropna()
+        return self.intrinsic(df['p'], df['g'], df['c'], c['heat_rate'], c['carbon_intensity'], c['strike_K'])
+
+    def build_signals(self, power_df, gas_close, target_closes):
+        """{ticker: {'value','validated','confidence','ic','t_stat'}} -- {} if there is no data."""
+        c = self.cfg
+        out = {}
+        if power_df is None:
+            return out
+        spread = self.spark_series(power_df, gas_close)
+        if spread is None or len(spread) < c['window'] + 60:
+            return out
+        z = (spread - spread.rolling(c['window']).mean()) / (spread.rolling(c['window']).std() + 1e-8)
+        sig = np.clip(z / 2.0, -1, 1)
+        for t in c['targets']:
+            close = target_closes.get(t)
+            if close is None or len(close) < 120:
+                continue
+            fwd = close.pct_change().shift(-1)
+            val = SignalValidator().validate(sig.dropna(), fwd.reindex(sig.dropna().index))
+            last = float(sig.iloc[-1]) if np.isfinite(sig.iloc[-1]) else 0.0
+            out[t] = {'value': last, 'validated': bool(val['validated']), 'confidence': float(val['confidence']),
+                      'ic': val['ic'], 't_stat': val['t_stat'], 'z': float(z.iloc[-1])}
+        return out
+
+def build_alpha_context(history, client=None, extra_fetch=None, asof=None):
+    """history: {ticker: daily Close Series} already downloaded for the main universe.
+    extra_fetch(tickers, years) -> {ticker: Series} (defaults to build_price_history)."""
+    fetch = extra_fetch or build_price_history
+    cfg = ALPHA_CONFIG
+    ctx = {'carry': {}, 'carbon': {}, 'spark': {}, 'letf_lines': [], 'status': []}
+
+    def note(msg):
+        ctx['status'].append(msg)
+        print(f"  {msg}")
+
+    print("Alpha stack: evaluating strategies 1-5 on fresh history...")
+    # ---- 1. roll yield -------------------------------------------------------
+    if cfg['roll_yield']['enabled']:
+        eng = RollYieldEngine()
+        for etf, spec in eng.FUTURES_MAP.items():
+            if etf not in history:
+                continue
+            try:
+                info = None
+                ry = eng.roll_yield_from_curve(eng.fetch_curve(etf, asof))
+                if ry is not None:
+                    info = {'carry_ann': ry, 'source': 'curve'}
+                alt = spec['alt']
+                if alt and alt in history:
+                    if info is None:
+                        info = eng.proxy_carry(history[etf], history[alt])
+                    if info is not None:
+                        info['beta_alt'] = eng.beta_to_front(history[etf], history[alt])
+                if info is None:
+                    note(f"[ROLL] {etf}: no curve and no strip proxy — overlay inactive")
+                else:
+                    ctx['carry'][etf] = info
+                    extra = f", t={info['t_stat']:+.1f}" if info.get('source') == 'proxy' else ''
+                    note(f"[ROLL] {etf}: carry {info['carry_ann']:+.1%}/yr via {info['source']}{extra}"
+                         + (f", {alt} beta {info['beta_alt']:.2f}" if info.get('beta_alt') is not None else ''))
+            except Exception as e:
+                note(f"[ROLL] {etf}: error {e}")
+    # ---- 3. carbon / energy equilibrium ---------------------------------------
+    cc = cfg['carbon_ect']
+    if cc['enabled']:
+        try:
+            if cc['target'] not in history:
+                note(f"[CARBON] {cc['target']} not in price history — abstaining")
+            else:
+                drivers = fetch(cc['drivers'], years=6)
+                if len(drivers) < len(cc['drivers']):
+                    note(f"[CARBON] missing drivers {sorted(set(cc['drivers']) - set(drivers))} — abstaining")
+                else:
+                    rec = CarbonEquilibriumEngine().evaluate(history[cc['target']], drivers, asof)
+                    ctx['carbon'][cc['target']] = rec
+                    if rec['validated']:
+                        note(f"[CARBON] {cc['target']} VALIDATED | z={rec['z']:+.2f} state={rec['state']:+d} value={rec['value']:+.2f} "
+                             f"| EG p={rec['coint_p']:.3f} HL={rec['half_life']:.0f}d ECM t={rec['ecm_t']:.1f} OOS IC {rec['ic']:+.3f} (t={rec['t_stat']:+.1f})"
+                             + (" | HALTED (event window)" if rec['halted'] else ""))
+                    else:
+                        note(f"[CARBON] {cc['target']} not validated — {'; '.join(rec['reasons']) or 'unknown'}")
+        except Exception as e:
+            note(f"[CARBON] error {e}")
+    # ---- 4. spark spread (data-gated) -----------------------------------------
+    sc = cfg['spark_spread']
+    if sc['enabled']:
+        try:
+            eng = SparkSpreadEngine()
+            pdf = eng.load_power_series(sc['power_csv'])
+            if pdf is None:
+                note(f"[SPARK] no usable {sc['power_csv']} (needs date,power columns, >=60 rows) — abstaining")
+            else:
+                gas = None if 'gas' in pdf.columns else fetch(['NG=F'], years=3).get('NG=F')
+                ctx['spark'] = eng.build_signals(pdf, gas, {t: history[t] for t in sc['targets'] if t in history})
+                for t, s in ctx['spark'].items():
+                    note(f"[SPARK] {t}: value {s['value']:+.2f} z={s['z']:+.2f} | OOS IC {s['ic']:+.3f} (t={s['t_stat']:+.1f}) "
+                         f"{'VALIDATED' if s['validated'] else 'not validated'}")
+        except Exception as e:
+            note(f"[SPARK] error {e}")
+    # ---- 2. LETF double-short: SHADOW ledger only -----------------------------
+    lc = cfg['letf_decay']
+    if lc['enabled']:
+        try:
+            legs = sorted({t for a, b, _ in lc['pairs'] for t in (a, b)})
+            ctx['letf_lines'] = DoubleShortSleeve().ledger_lines(fetch(legs, years=lc['history_years']), client)
+        except Exception as e:
+            note(f"[LETF] error {e}")
+    return ctx
+
+
+class AlphaStackTrader(MultiAssetClimateTrader):
+    def __init__(self, *args, alpha_ctx=None, history=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.alpha_ctx = alpha_ctx or {}
+        self.history = history or {}
+        self.roll = RollYieldEngine()
+        self.cross_hedger = CrossHedger()
+        self._letf_printed = False
+
+    # ------------------------------------------------------------- signals
+    def collect_signals(self, ticker, info):
+        sigs = super().collect_signals(ticker, info)
+        c = self.alpha_ctx.get('carbon', {}).get(ticker)
+        if c:
+            sigs['carbon_ect'] = {'value': float(c['value']), 'validated': bool(c['validated'] and not c['halted']),
+                                  'confidence': float(c['confidence'])}
+        s = self.alpha_ctx.get('spark', {}).get(ticker)
+        if s:
+            sigs['spark'] = {'value': float(s['value']), 'validated': bool(s['validated']), 'confidence': float(s['confidence'])}
+        return sigs
+
+    # ------------------------------------------------- strategy 1 overlay
+    def _close_alt_if_held(self, ticker, stock_pos, why):
+        alt = RollYieldEngine.FUTURES_MAP.get(ticker, {}).get('alt')
+        if alt and stock_pos.get(alt, 0.0) > 0:
+            self._submit_stock_order(alt, OrderSide.SELL, stock_pos[alt], why)
+
+    def _act_on_signal(self, ticker, info, score, decision, stock_pos, option_pos, allow_short):
+        if ticker in RollYieldEngine.FUTURES_MAP and ALPHA_CONFIG['roll_yield']['enabled']:
+            if score <= 0:
+                self._close_alt_if_held(ticker, stock_pos, 'bearish: closing strip-ETF substitute')
+            else:
+                d = self.roll.decide(ticker, score, self.alpha_ctx.get('carry', {}).get(ticker))
+                print(f"    [ROLL] {ticker}: {d['why']}")
+                orig_qty = self.max_qty_per_trade
+                self.max_qty_per_trade = max(1, int(round(orig_qty * d['size_mult'])))
+                try:
+                    if d['action'] == 'substitute':
+                        held_front = stock_pos.get(ticker, 0.0)
+                        if held_front > 0:
+                            self._submit_stock_order(ticker, OrderSide.SELL, held_front, f"roll overlay: moving to {d['symbol']}")
+                        return super()._act_on_signal(d['symbol'], EXPANDED_UNIVERSE.get(d['symbol'], info), score,
+                                                      decision, stock_pos, option_pos, allow_short)
+                    self._close_alt_if_held(ticker, stock_pos, 'roll overlay: carry acceptable, back to front ETF')
+                    return super()._act_on_signal(ticker, info, score, decision, stock_pos, option_pos, allow_short)
+                finally:
+                    self.max_qty_per_trade = orig_qty
+        return super()._act_on_signal(ticker, info, score, decision, stock_pos, option_pos, allow_short)
+
+    # ---------------------------------------------- strategy 5 cross-hedge
+    def _positions_snapshot(self):
+        stock, options = super()._positions_snapshot()
+        if stock is not None and getattr(self, '_hide_xhedge', False):
+            # KOLD/SCO are energy inverse ETFs, not market beta: the SPY-beta layer must not read them as core longs.
+            stock = {t: q for t, q in stock.items() if t not in set(ALPHA_CONFIG['partial_hedge']['hedge_map'].values())}
+        return stock, options
+
+    def _check_and_place_hedge(self, can_trade=True):
+        self._hide_xhedge = True
+        try:
+            super()._check_and_place_hedge(can_trade)
+        finally:
+            self._hide_xhedge = False
+        if not ALPHA_CONFIG['partial_hedge']['enabled']:
+            return
+        try:
+            self._cross_hedge(can_trade)
+        except Exception as e:
+            print(f"  [XHEDGE] skipped: {e}")
+
+    def _cross_hedge(self, can_trade):
+        h = ALPHA_CONFIG['partial_hedge']
+        stock_pos, _ = self._positions_snapshot()
+        if stock_pos is None:
+            print("  [XHEDGE] positions unavailable — no evaluation this scan.")
+            return
+        pv = float(self.client.get_account().portfolio_value)
+        inst = sorted(set(h['hedge_map'].values()))
+        prices = {t: self._last_price(t) for t in set(stock_pos) | set(inst)}
+        prices = {t: p for t, p in prices.items() if p}
+        skip = set(inst) | set(self.hedger.HEDGE_SHARES)
+        notionals = {t: q * prices[t] for t, q in stock_pos.items() if t in prices and t not in skip}
+        held = {s: stock_pos.get(s, 0.0) * prices.get(s, 0.0) for s in inst}
+        cols = (set(notionals) | set(inst)) & set(self.history)
+        rets = pd.DataFrame({t: self.history[t].pct_change() for t in cols})
+        plan = self.cross_hedger.plan(notionals, rets, pv, held)
+        print(f"  [XHEDGE] {plan['reason']} | lambda={plan['lambda']:.2f} | 1d CVaR95 ${plan['cvar_unhedged']:,.0f}"
+              f" -> ${plan['cvar_hedged']:,.0f} (budget ${plan['budget']:,.0f})"
+              + (f" | decay cost ~${plan['decay_cost_ann']:,.0f}/yr" if plan['targets'] else '')
+              + (" | BUDGET BREACHED" if plan['breached'] else ''))
+        if not can_trade:
+            return
+        band = h['rebalance_band']
+        for sym in inst:
+            p = prices.get(sym)
+            if not p:
+                continue
+            tgt_sh, held_sh = plan['targets'].get(sym, 0.0) / p, stock_pos.get(sym, 0.0)
+            if tgt_sh >= 1 and tgt_sh - held_sh >= max(1.0, band * tgt_sh):
+                self._submit_stock_order(sym, OrderSide.BUY, int(tgt_sh - held_sh), f"cross-hedge | lambda={plan['lambda']:.2f}")
+            elif held_sh > 0 and held_sh > (1 + band) * tgt_sh + 1:
+                self._submit_stock_order(sym, OrderSide.SELL, int(held_sh - tgt_sh), "cross-hedge trim/unwind")
+
+    # ----------------------------------------------------------------- scan
+    def evaluate_and_trade_multi_asset(self, score_threshold=0.3):
+        super().evaluate_and_trade_multi_asset(score_threshold)
+        if not self._letf_printed:
+            self._letf_printed = True
+            if self.alpha_ctx.get('letf_lines'):
+                print("  [LETF double-short — SHADOW ledger, no orders placed]")
+                for line in self.alpha_ctx['letf_lines']:
+                    print(line)
+
+def run_alpha_selftests(verbose=True):
+    """Fast, offline, deterministic. Returns (all_ok, {name: (ok, detail)})."""
+    results = {}
+
+    def check(name, fn):
+        try:
+            ok, detail = fn()
+        except Exception as e:
+            ok, detail = False, f'raised {type(e).__name__}: {e}'
+        results[name] = (bool(ok), detail)
+        if verbose:
+            print(f"  {'PASS' if ok else 'FAIL'}  {name}: {detail}")
+
+    def t_roll():
+        e = RollYieldEngine()
+        t1 = pd.Timestamp('2026-11-20'); t2 = t1 + pd.Timedelta(days=30)
+        ry = e.roll_yield_from_curve([(t1, 100.0), (t2, 102.0)])
+        exact = float(np.log(100 / 102) / (30 / 365))
+        back = e.roll_yield_from_curve([(t1, 102.0), (t2, 100.0)])
+        d1 = e.decide('UNG', 0.6, {'carry_ann': -0.12, 'source': 'curve', 'beta_alt': 0.6})
+        d2 = e.decide('UNG', 0.6, {'carry_ann': -0.075, 'source': 'curve', 'beta_alt': 0.6})
+        d3 = e.decide('UNG', 0.6, {'carry_ann': -0.02, 'source': 'curve'})
+        d4 = e.decide('CORN', 0.6, {'carry_ann': -0.30, 'source': 'curve'})
+        d5 = e.decide('UNG', 0.6, {'carry_ann': -0.30, 'source': 'proxy', 't_stat': 0.4, 'beta_alt': 0.6})
+        d6 = e.decide('UNG', -0.6, {'carry_ann': -0.30, 'source': 'curve', 'beta_alt': 0.6})
+        ok = (abs(ry - exact) < 1e-12 and back > 0 and d1['action'] == 'substitute' and d1['symbol'] == 'UNL'
+              and d2['action'] == 'haircut' and 0.25 < d2['size_mult'] < 1 and d3['action'] == 'proceed'
+              and d4['action'] == 'haircut' and abs(d4['size_mult'] - 0.25) < 1e-9
+              and d5['action'] == 'proceed' and d6['action'] == 'proceed')
+        return ok, f"curve roll yield {ry:+.4f} (exact {exact:+.4f}); overlay branches substitute/haircut/proceed correct"
+
+    def t_letf():
+        g = np.random.default_rng(1)
+        ex, ap = [], []
+        for _ in range(600):
+            r = np.exp(g.normal(0, 0.02, 20) - 0.0002) - 1
+            ex.append(LETFDecay.pair_payoff_exact(r)); ap.append(LETFDecay.pair_payoff_second_order(r))
+        corr = float(np.corrcoef(ex, ap)[0, 1])
+        chop = LETFDecay.pair_payoff_exact(np.tile([0.03, -0.0291], 10))
+        trend = LETFDecay.pair_payoff_exact(np.full(20, 0.0045))
+        ok = corr > 0.99 and chop > 0 > trend and abs(LETFDecay.expected_payoff_gbm(0.0, 1.0)) < 1e-12 \
+            and LETFDecay.expected_payoff_gbm(0.3, 0.25) < 0
+        return ok, f"Eq.1 corr {corr:.4f}; chop payoff {chop:+.3f} > 0 > trend payoff {trend:+.3f}; E[payoff]=0 at mu=0 (no free lunch)"
+
+    def t_letf_bt():
+        def under(n, persistent, seed):
+            g = np.random.default_rng(seed); r = np.zeros(n); i = 0; prev = 0.0
+            while i < n:
+                L, chop = int(g.integers(40, 80)), g.random() < 0.5
+                for j in range(i, min(i + L, n)):
+                    eps = g.normal(0, 0.02 if persistent else 0.025)
+                    r[j] = (-0.7 * prev + eps) if (persistent and chop) else ((0.0045 + 0.3 * prev + eps * 0.5) if persistent else eps)
+                    prev = r[j]
+                i += L
+            r = np.clip(r, -0.3, 0.3)
+            return pd.Series(100 * np.exp(np.cumsum(np.log1p(r))), index=pd.bdate_range('2018-01-01', periods=n))
+        bt, tot = DoubleShortBacktester(), {}
+        for name, pers in (('rw', False), ('regime', True)):
+            vals = []
+            for seed in range(3):
+                u = under(1500, pers, seed)
+                out, tr = bt.run(LETFDecay.build_letf(u, 2.0), LETFDecay.build_letf(u, -2.0))
+                vals.append(bt.metrics(out, tr)['Total Return (%)'])
+            tot[name] = float(np.mean(vals))
+        return tot['rw'] < 0 < tot['regime'], f"random walk mean return {tot['rw']:+.0f}% (<0: no free lunch) vs persistent-regime {tot['regime']:+.0f}% (>0)"
+
+    def t_spark():
+        e = SparkSpreadEngine()
+        b = dict(Fe=110., Fg=35., Fc=70., hg=2.0, hc=0.37, K=5., se=0.55, sg=0.50, sc=0.40, rho_eg=0.8, rho_ec=0.5, rho_gc=0.6, T=0.5, r=0.03)
+        k = e.clean_spark_call(**b); m, se_ = e.mc_clean_spark_call(**b, n=200000)
+        s = np.sqrt(0.55 ** 2 - 2 * 0.8 * 0.55 * 0.50 + 0.50 ** 2)
+        d1 = (np.log(110 / 80) + 0.5 * s * s * 0.5) / (s * np.sqrt(0.5))
+        marg = float(np.exp(-0.03 * 0.5) * (110 * norm.cdf(d1) - 80 * norm.cdf(d1 - s * np.sqrt(0.5))))
+        k0 = e.clean_spark_call(**{**b, 'Fc': 0.0, 'hc': 0.0, 'K': 0.0, 'Fg': 40.0})
+        gk = e.greeks(**b)
+        ok = abs(k - m) <= max(4 * se_, 0.015 * m) and abs(k0 - marg) < 1e-6 and gk['power'] > 0 > gk['gas'] and gk['carbon'] < 0
+        return ok, f"Kirk {k:.2f} vs MC {m:.2f} ({(k - m) / m:+.2%}); Margrabe exact to 1e-6; deltas power {gk['power']:+.2f} gas {gk['gas']:+.2f} carbon {gk['carbon']:+.2f}"
+
+    def t_ou():
+        ou, res = OUSwitching(), {}
+        for c in (0.02, 0.1, 0.4):
+            res[c] = ou.solve(0.97, c)
+        e = [res[c]['entry'] for c in res]
+        ok = all(res[c]['converged'] and res[c]['entry'] < res[c]['exit'] for c in res) and e[0] > e[1] > e[2] and e[2] < -0.5
+        st = OUSwitching.apply_band(np.array([0, -1.5, -0.4, 0.7, 1.7, 0.0]), -1.2, 0.5).tolist()
+        return ok and st == [0, 1, 1, 0, -1, -1], f"entry bands {', '.join(f'{x:+.2f}' for x in e)} widen with cost; band replay {st}"
+
+    def t_carbon():
+        def synth(seed, coint, n=800):
+            g = np.random.default_rng(seed); idx = pd.bdate_range('2021-01-01', periods=n)
+            gas = np.cumsum(g.normal(0.0002, 0.03, n)) + np.log(40); oil = np.cumsum(g.normal(0.0001, 0.018, n)) + np.log(80)
+            fx = np.cumsum(g.normal(0, 0.004, n)) + np.log(1.08)
+            if coint:
+                dev = np.zeros(n)
+                for t in range(1, n):
+                    dev[t] = 0.95 * dev[t - 1] + g.normal(0, 0.012)
+                y = np.log(25) + 0.25 * (gas - np.log(40)) + 0.15 * (oil - np.log(80)) + 0.8 * (fx - np.log(1.08)) + dev
+            else:
+                y = np.cumsum(g.normal(0, 0.015, n)) + np.log(25)
+            return (pd.Series(np.exp(y), index=idx), {'TTF=F': pd.Series(np.exp(gas), index=idx),
+                    'BZ=F': pd.Series(np.exp(oil), index=idx), 'EURUSD=X': pd.Series(np.exp(fx), index=idx)})
+        eng = CarbonEquilibriumEngine()
+        px, drv = synth(3, True)
+        df = eng.prepare(px, drv)
+        s1, _ = eng.walk_forward(df)
+        df2 = df.copy()
+        df2.iloc[-120:] = df2.iloc[-120:] + np.random.default_rng(9).normal(0, 0.5, df2.iloc[-120:].shape)
+        s2, _ = eng.walk_forward(df2)
+        cut = len(df) - 120
+        same = bool(np.allclose(s1.iloc[:cut].fillna(9).values, s2.iloc[:cut].fillna(9).values))
+        fit = eng._fit_all(df.tail(504))
+        el = fit['params']['beta'] / fit['params']['xsd']
+        px0, drv0 = synth(21, False)
+        null_rec = eng.evaluate(px0, drv0)
+        ok = same and abs(el[2] - 0.8) < 0.25 and not null_rec['validated']
+        return ok, (f"walk-forward has no look-ahead={same}; FX elasticity {el[2]:.2f} (true 0.80); "
+                    f"unrelated random walk validated={null_rec['validated']} (must be False)")
+
+    def t_hedge():
+        g = np.random.default_rng(4); n = 300
+        r = g.normal(0, 0.03, n)
+        rets = pd.DataFrame({'UNG': r, 'KOLD': -2 * r + g.normal(0, 0.01, n), 'SCO': g.normal(0, 0.03, n)})
+        ch = CrossHedger({'cvar_budget_pct': 0.010})
+        tight = ch.plan({'UNG': 20000.0}, rets, 100000.0)
+        loose = CrossHedger({'cvar_budget_pct': 0.50}).plan({'UNG': 20000.0}, rets, 100000.0)
+        wrong = ch.plan({'UNG': 20000.0}, pd.DataFrame({'UNG': r, 'KOLD': 2 * r + g.normal(0, 0.01, n)}), 100000.0)
+        h_full = tight['targets'].get('KOLD', 0) / max(tight['lambda'], 1e-9)
+        ok = (tight['lambda'] > 0 and tight['cvar_hedged'] < tight['cvar_unhedged'] and abs(h_full - 10000.0) < 1500.0
+              and loose['lambda'] == 0.0 and not wrong['targets'])
+        return ok, (f"lambda {tight['lambda']:.2f} cuts CVaR ${tight['cvar_unhedged']:,.0f}->${tight['cvar_hedged']:,.0f}; "
+                    f"min-var hedge ${h_full:,.0f} (theory ~$10,000); loose budget -> lambda 0; positively-correlated instrument rejected")
+
+    def t_arbiter():
+        a = SignalArbiter()
+        d = a.resolve({'carbon_ect': {'value': 0.6, 'validated': True, 'confidence': 0.7},
+                       'spark': {'value': 0.5, 'validated': False, 'confidence': 0.0}})
+        ok = 'carbon_ect' in a.PRIORITY and 'spark' in a.PRIORITY and d['action'] == 'long' and d['rule'] == 'SINGLE_VALIDATED' \
+            and any(n == 'spark' for n, _ in d['ignored'])
+        return ok, f"new families registered; validated carbon_ect trades alone ({d['rule']}), unvalidated spark ignored"
+
+    for name, fn in (('roll_yield', t_roll), ('letf_identity', t_letf), ('letf_backtest_honesty', t_letf_bt),
+                     ('spark_pricing', t_spark), ('ou_switching', t_ou), ('carbon_engine', t_carbon),
+                     ('cross_hedger', t_hedge), ('arbiter_families', t_arbiter)):
+        check(name, fn)
+    all_ok = all(ok for ok, _ in results.values())
+    if verbose:
+        print(f"  => {'ALL ALPHA SELF-TESTS PASSED' if all_ok else 'SELF-TEST FAILURE — do not deploy'}")
+    return all_ok, results
+
+
 class DiscordWebhook:
     def __init__(self, url):
         self.url = (url or '').strip()
@@ -1482,53 +2560,30 @@ class CloudRunner:
 
     # -------------------------------------------------------------------- run
     def run(self, hours=5.5, scan_interval_seconds=3600):
-        """hours=None means CONTINUOUS: run until a graceful SIGTERM/SIGINT
-        (e.g. `systemctl stop`) or a Discord liquidation, never on a timer.
-        This is what the GCP always-on VM uses; GitHub Actions passes a
-        real `hours` and behaves exactly as before.
-
-        Flatten-on-exit rule, so a crash-restart loop (systemd `Restart=always`)
-        can't repeatedly flatten a book it never meant to touch:
-          * liquidated via Discord              -> already flattened, nothing to do
-          * bounded run (hours set)              -> ALWAYS flattens at the end,
-                                                     timer or crash, same as before
-          * continuous run, graceful stop signal -> flattens (this is the
-                                                     intentional "shut it down" path)
-          * continuous run, unexpected exception -> does NOT flatten; logs it,
-                                                     lets systemd restart with
-                                                     positions intact
-        """
-        continuous = hours is None
         print(f"Universe: {list(EXPANDED_UNIVERSE.keys())}")
-        print(f"Run mode: {'CONTINUOUS (until stopped)' if continuous else f'WINDOWED ({hours:.2f}h then flatten)'}"
-              f" | scan every {scan_interval_seconds}s | control poll every {self.poll_seconds}s")
         try:
             self.start_equity = float(self.client.get_account().portfolio_value)
         except Exception:
             self.start_equity = 0.0
-        self.notify_main.post(f"🚀 **Trading {'session' if continuous else 'window'} started** | "
-                              f"Universe: {list(EXPANDED_UNIVERSE.keys())} "
-                              f"| Starting equity: ${self.start_equity:,.2f}"
-                              + ("" if continuous else f" | window: {hours:.2f}h"))
+        self.notify_main.post(f"🚀 **Trading window started** | Universe: {list(EXPANDED_UNIVERSE.keys())} "
+                              f"| Starting equity: ${self.start_equity:,.2f}")
         if self.control.enabled:
             snap = self.snapshot()
             if snap:
-                self.control.open_panel(self._panel_text(snap, status='LIVE' if not continuous else 'LIVE (continuous)'))
+                self.control.open_panel(self._panel_text(snap))
         else:
             print("  ℹ [CONTROL] DISCORD_CONTROL_WEBHOOK_URL not set — no liquidation panel this run.")
 
-        end_time = None if continuous else time.time() + hours * 3600
+        end_time = time.time() + hours * 3600
         next_scan = 0.0
-        graceful_stop = False
-        crashed = False
         try:
-            while end_time is None or time.time() < end_time:
+            while time.time() < end_time:
                 if time.time() >= next_scan:
                     scan_started = time.time()
                     try:
                         self.trader.evaluate_and_trade_multi_asset()
                     except Exception as e:
-                        print(f"  [SCAN FAILED] {e} — continuing to next scan, not crashing the {'session' if continuous else 'window'}.")
+                        print(f"  [SCAN FAILED] {e} — continuing to next scan, not crashing the window.")
                     self.report(f"Scan {datetime.now().strftime('%H:%M:%S')}")
                     next_scan = scan_started + scan_interval_seconds
 
@@ -1536,68 +2591,29 @@ class CloudRunner:
                 if request and self.liquidate(request):
                     break
 
-                sleep_for = [self.poll_seconds, next_scan - time.time()]
-                if end_time is not None:
-                    remaining = end_time - time.time()
-                    if remaining <= 0:
-                        break
-                    sleep_for.append(remaining)
-                time.sleep(max(0.0, min(sleep_for)))
-        except KeyboardInterrupt:
-            # our SIGTERM/SIGINT handler (installed in run_from_env) raises this --
-            # an intentional, graceful shutdown request, not a crash.
-            graceful_stop = True
-            print("\n[SIGNAL] graceful stop requested — flattening and exiting.")
-        except Exception as e:
-            crashed = True
-            print(f"  [FATAL] unhandled error in the run loop: {e}")
+                remaining = end_time - time.time()
+                if remaining <= 0:
+                    break
+                time.sleep(max(0.0, min(self.poll_seconds, remaining, next_scan - time.time())))
         finally:
-            # Every step below is best-effort and independently guarded: a failure
-            # reporting the outcome (a Discord hiccup, a stale order id) must never
-            # itself raise and turn a clean, intentional shutdown into an unhandled
-            # crash -- that would corrupt the exact graceful-vs-crash distinction
-            # this method exists to make (systemd would then see "crashed" and NOT
-            # flatten next time, for a shutdown that actually completed fine).
             if self.liquidated:
                 print("Window ending early (liquidated on request).")
-            elif crashed and continuous:
-                print("Session ending after an unexpected error — NOT flattening: continuous mode assumes "
-                      "systemd (Restart=always) will bring the process back up with positions intact. "
-                      "Use the Discord control panel or the Alpaca dashboard if you need to close them by hand.")
             else:
-                print(("Session ending (graceful stop). " if continuous else "Window ending. ") + "Flattening portfolio...")
+                print("Window ending. Flattening portfolio...")
                 try:
                     self.client.close_all_positions(cancel_orders=True)
                     print("Portfolio flattened. Cloud worker shutting down cleanly.")
                 except Exception as e:
                     print(f"  [FLATTEN FAILED] {e} -- check open positions manually in the Alpaca dashboard.")
-            try:
-                self.trader.poll_order_fills()
-            except Exception as e:
-                print(f"  [SHUTDOWN] poll_order_fills failed ({e}) — continuing shutdown.")
-            not_flattened = crashed and continuous and not self.liquidated
-            try:
-                final = self.report("Final (unexpected stop, not flattened)" if not_flattened else "Final (post-flatten)")
-            except Exception as e:
-                print(f"  [SHUTDOWN] final report() failed ({e}) — continuing shutdown.")
-                final = None
-            how = (f"liquidated at {self.liquidated['at']} UTC by {self.liquidated['user']} "
-                   f"({self.LIQUIDATE_LABELS[self.liquidated['kind']]})" if self.liquidated
-                   else "crashed, positions left open — restarting" if not_flattened
-                   else "graceful stop, portfolio flattened" if continuous
-                   else "window ended, portfolio flattened")
+            self.trader.poll_order_fills()
+            final = self.report("Final (post-flatten)")
             if final and self.control.message_id:
-                try:
-                    self.control.update_panel(self._panel_text(final, status=f"ENDED — {how}"))
-                except Exception as e:
-                    print(f"  [SHUTDOWN] control panel update failed ({e}) — continuing shutdown.")
-            try:
-                self.notify_main.post(("🧯" if not_flattened else "🛑") + f" **Trading {'session' if continuous else 'window'} ended** — "
-                                      + ("liquidated early on request." if self.liquidated
-                                         else "crashed — positions left open, restarting." if not_flattened
-                                         else "portfolio flattened."))
-            except Exception as e:
-                print(f"  [SHUTDOWN] final Discord notification failed ({e}).")
+                how = (f"liquidated at {self.liquidated['at']} UTC by {self.liquidated['user']} "
+                       f"({self.LIQUIDATE_LABELS[self.liquidated['kind']]})" if self.liquidated
+                       else "window ended, portfolio flattened")
+                self.control.update_panel(self._panel_text(final, status=f"ENDED — {how}"))
+            self.notify_main.post("🛑 **Trading window ended** — "
+                                  + ("liquidated early on request." if self.liquidated else "portfolio flattened."))
 
 def build_live_stat_arb_signals(price_history, window_days=252):
     """Cointegration is tested on the trailing year of the history already
@@ -1614,9 +2630,7 @@ def build_live_stat_arb_signals(price_history, window_days=252):
     return build_stat_arb_signals(closes, return_meta=True)
 
 
-def run_from_env(client, hours=5.5, scan_interval_seconds=3600, poll_seconds=60):
-    """Entry point for cloud_bot.py. Webhooks/bot token come from env vars
-    (GitHub Actions secrets); any that are unset just switch that feature off."""
+def run_alpha_from_env(client, hours=5.5, scan_interval_seconds=3600, poll_seconds=60):
     import signal
     main_hook = DiscordWebhook(os.getenv('DISCORD_WEBHOOK_URL'))
     log_hook = DiscordWebhook(os.getenv('DISCORD_LOG_WEBHOOK_URL'))
@@ -1624,55 +2638,48 @@ def run_from_env(client, hours=5.5, scan_interval_seconds=3600, poll_seconds=60)
                                  os.getenv('DISCORD_BOT_TOKEN'), os.getenv('DISCORD_ALLOWED_USER_IDS'))
     log_stream = DiscordLogStream(log_hook)
 
-    def _on_sigterm(signum, frame):        # workflow cancel / systemctl stop / VM shutdown -> graceful flatten in `finally`
+    def _on_sigterm(signum, frame):
         raise KeyboardInterrupt()
-    for _sig in (signal.SIGTERM, signal.SIGINT):
-        try:
-            signal.signal(_sig, _on_sigterm)
-        except Exception:
-            pass
+    try:
+        signal.signal(signal.SIGTERM, _on_sigterm)
+    except Exception:
+        pass
 
     log_stream.start()
     try:
-        print(f"Cloud trading window started at {datetime.now().strftime('%Y-%m-%d %H:%M:%S UTC')}")
-        try:
-            print("Downloading price history (signals, validation, stat-arb and hedge betas all use it)...")
-            history = build_price_history(sorted(EXPANDED_UNIVERSE.keys()))
-            signal_tickers = {t for t, i in EXPANDED_UNIVERSE.items() if i['asset_class'] != 'hedge_only'}
-            book = PriceSignalBook(history)
-            book.validate_all(signal_tickers)
-            print("Price-signal validation (rank-IC vs next-day return over the trailing ~5y; VALID = allowed to trade on its own):")
-            for line in book.summary_lines():
-                print(line)
-            stat_arb_signals, stat_arb_meta = build_live_stat_arb_signals(history)
-            hedger = BetaNeutralHedger()
-            betas = hedger.estimate_betas(history)
-            print(f"Hedge betas vs SPY (shrunk): { {t: round(b, 2) for t, b in betas.items()} }")
-            n_valid = sum(r['validated'] for recs in book.validation.values() for r in recs.values())
-            weather_valid = [t for t, d in DIRECTION_MAP.items() if d.get('direction_sign') and d.get('confidence', 0) >= MultiAssetClimateTrader.MIN_WEATHER_CONFIDENCE]
-            main_hook.post(f"🧭 **Signal status** | validated price signals: {n_valid} | weather-validated tickers: "
-                           f"{weather_valid or 'none'} | cointegrated names: {sorted(stat_arb_meta) or 'none'}")
-            trader = MultiAssetClimateTrader(
-                client, MultiSignalEngine(OptionsAwarePricingEngine(), anomaly_predictor=None),
-                hedger, DIRECTION_MAP, stat_arb_signals=stat_arb_signals, stat_arb_meta=stat_arb_meta,
-                price_book=book, betas=betas,
-                notifier=main_hook.post, api_key=os.getenv('ALPACA_API_KEY'),
-                api_secret=os.getenv('ALPACA_SECRET_KEY'))
-        except KeyboardInterrupt:
-            # SIGTERM/SIGINT arrived during startup (price history / cointegration /
-            # validation), before the trading loop -- and therefore before
-            # CloudRunner.run()'s own graceful-stop handling -- even exists yet.
-            # Still honour "graceful stop -> flatten": there may be positions left
-            # open from a PREVIOUS run of this same continuously-restarting service.
-            print("\n[SIGNAL] graceful stop requested during startup (before the trading loop began) — "
-                  "flattening any existing positions and exiting.")
-            try:
-                client.close_all_positions(cancel_orders=True)
-                print("Portfolio flattened (best effort) before exit.")
-            except Exception as e:
-                print(f"  [FLATTEN FAILED] {e} -- check open positions manually in the Alpaca dashboard.")
-            main_hook.post("🛑 **Stopped during startup** (graceful) — flattened any existing positions.")
-            return
+        print(f"Alpha-stack cloud window started at {datetime.now().strftime('%Y-%m-%d %H:%M:%S UTC')}")
+        print("Alpha self-tests (the bot refuses to trade if any fail):")
+        ok, results = run_alpha_selftests()
+        if not ok:
+            bad = [n for n, (passed, _) in results.items() if not passed]
+            main_hook.post(f"🚫 **Self-test failure — NOT trading this window**: {bad}")
+            raise SystemExit(2)
+        print("Downloading price history (signals, validation, stat-arb, betas, hedges all use it)...")
+        history = build_price_history(sorted(set(EXPANDED_UNIVERSE) | set(ALPHA_AUX_TICKERS)))
+        signal_tickers = {t for t, i in EXPANDED_UNIVERSE.items() if i['asset_class'] != 'hedge_only'}
+        book = PriceSignalBook({t: s for t, s in history.items() if t in EXPANDED_UNIVERSE})
+        book.validate_all(signal_tickers)
+        print("Price-signal validation (rank-IC vs next-day return; VALID = allowed to trade on its own):")
+        for line in book.summary_lines():
+            print(line)
+        stat_arb_signals, stat_arb_meta = build_live_stat_arb_signals(history)
+        hedger = BetaNeutralHedger()
+        betas = hedger.estimate_betas({t: s for t, s in history.items() if t in EXPANDED_UNIVERSE})
+        print(f"Hedge betas vs SPY (shrunk): { {t: round(b, 2) for t, b in betas.items()} }")
+        ctx = build_alpha_context(history, client)
+        n_valid = sum(r['validated'] for recs in book.validation.values() for r in recs.values())
+        weather_valid = [t for t, d in DIRECTION_MAP.items() if d.get('direction_sign') and d.get('confidence', 0) >= MultiAssetClimateTrader.MIN_WEATHER_CONFIDENCE]
+        carbon_ok = [t for t, r in ctx['carbon'].items() if r['validated']]
+        spark_ok = [t for t, r in ctx['spark'].items() if r['validated']]
+        main_hook.post(f"🧭 **Signal status** | validated price signals: {n_valid} | weather-validated: {weather_valid or 'none'} "
+                       f"| cointegrated: {sorted(stat_arb_meta) or 'none'} | carbon_ect: {carbon_ok or 'none'} | spark: {spark_ok or 'none'} "
+                       f"| carry known for: {sorted(ctx['carry']) or 'none'}")
+        trader = AlphaStackTrader(
+            client, MultiSignalEngine(OptionsAwarePricingEngine(), anomaly_predictor=None),
+            hedger, DIRECTION_MAP, stat_arb_signals=stat_arb_signals, stat_arb_meta=stat_arb_meta,
+            price_book=book, betas=betas, notifier=main_hook.post,
+            api_key=os.getenv('ALPACA_API_KEY'), api_secret=os.getenv('ALPACA_SECRET_KEY'),
+            alpha_ctx=ctx, history=history)
         CloudRunner(client, trader, main_hook, control, poll_seconds).run(hours, scan_interval_seconds)
     finally:
         log_stream.stop()
@@ -1681,7 +2688,6 @@ def run_from_env(client, hours=5.5, scan_interval_seconds=3600, poll_seconds=60)
 OPTIONS_API_AVAILABLE = probe_options_api_surface()
 
 if __name__ == "__main__":
-    _run_mode = (os.getenv('RUN_MODE') or 'window').strip().lower()
-    _hours = None if _run_mode == 'continuous' else float(os.getenv('WINDOW_HOURS') or '2.25')
-    _scan_interval = int(os.getenv('SCAN_INTERVAL_SECONDS') or '3600')
-    run_from_env(client, hours=_hours, scan_interval_seconds=_scan_interval)
+    if client is None:
+        raise SystemExit('ALPACA_API_KEY / ALPACA_SECRET_KEY are not set')
+    run_alpha_from_env(client, hours=float(os.getenv('WINDOW_HOURS') or '1.0833'))
