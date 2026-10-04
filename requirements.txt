@@ -1,0 +1,8 @@
+pandas
+numpy
+scipy
+statsmodels
+yfinance
+requests
+alpaca-py
+pytz
