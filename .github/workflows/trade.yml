@@ -1,32 +1,28 @@
-name: Cloud Climate Trading Bot (Multi-Asset)
+name: Cloud Climate Trading Bot (v7 alpha stack)
 
 on:
   workflow_dispatch:
     inputs:
       window_hours:
-        description: 'Hours to trade before flattening & stopping (decimal, e.g. 5.5). Leave default to reuse what was set at deploy time.'
+        description: 'Hours to trade before flattening (decimal). Default reuses the deploy-time value.'
         required: false
-        default: '2.2500'
-  # US equities only trade 13:30-20:00 UTC (9:30-16:00 ET) while daylight time
-  # is in force (until 1 Nov 2026), 14:30-21:00 UTC after. The bot places NO
-  # orders while the market is closed, so trigger/schedule it inside that window,
-  # e.g. weekdays 13:35 UTC (a run then ends before the close if long enough):
-  # schedule:
-  #   - cron: '35 13 * * 1-5'
+        default: '1.0833'
+  schedule:
+    - cron: '35 13 * * 1-5'   # weekdays 13:35 UTC (US market opens 13:30 UTC until 1 Nov 2026, 14:30 UTC after; the bot places no orders while closed)
 
 jobs:
   trade:
     runs-on: ubuntu-latest
+    timeout-minutes: 355
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
-      - name: Install Dependencies
-        run: pip install pandas numpy scipy statsmodels yfinance requests alpaca-py pytz
-      - name: Run Autonomous Trading Bot
+          python-version: '3.11'
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Run bot
         env:
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
@@ -35,9 +31,5 @@ jobs:
           DISCORD_CONTROL_WEBHOOK_URL: ${{ secrets.DISCORD_CONTROL_WEBHOOK_URL }}
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
           DISCORD_ALLOWED_USER_IDS: ${{ secrets.DISCORD_ALLOWED_USER_IDS }}
-          # Empty on a schedule-triggered run (no inputs exist then) -- the
-          # bot itself treats an empty/unset value as "use the baked-in
-          # default from deploy time", so scheduled runs still get a sane
-          # duration without this ever being blank on the Python side.
           WINDOW_HOURS: ${{ github.event.inputs.window_hours }}
         run: python -u cloud_bot.py
